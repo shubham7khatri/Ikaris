@@ -5,6 +5,16 @@ import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.ContentValues
 import android.content.pm.PackageManager
+import android.content.res.ColorStateList
+import android.graphics.Canvas
+import android.graphics.Matrix
+import android.graphics.Paint
+import android.graphics.RectF
+import android.graphics.Typeface
+import android.graphics.drawable.Drawable
+import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.LayerDrawable
+import android.media.MediaMetadataRetriever
 import android.graphics.Color
 import android.graphics.ImageFormat
 import android.graphics.SurfaceTexture
@@ -25,6 +35,7 @@ import android.provider.MediaStore
 import android.view.*
 import android.widget.*
 import java.io.OutputStream
+import kotlin.math.hypot
 import kotlin.math.ln
 import kotlin.math.pow
 import kotlin.math.roundToInt
@@ -36,15 +47,26 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
 
     private lateinit var texture: TextureView
     private lateinit var previewBox: FrameLayout
+    private lateinit var grid: Guides
     private lateinit var status: TextView
-    private lateinit var shutterButton: Button
-    private lateinit var modeButton: Button
-    private lateinit var controlButton: Button
-    private lateinit var lensButton: Button
-    private lateinit var rawButton: Button
-    private lateinit var sizeButton: Button
-    private lateinit var manualPanel: LinearLayout
+    private lateinit var timer: TextView
+    private lateinit var topBar: LinearLayout
+    private lateinit var panel: LinearLayout
+    private lateinit var lensBar: LinearLayout
+    private lateinit var shutterButton: View
+    private lateinit var modeButton: TextView
+    private lateinit var uiButton: TextView
 
+    /** Which adjustment is open in the bottom panel. */
+    private var open: String? = null
+    private var pro = false
+    private var chosenFps = 30
+    private var bitrate = 80
+    private var useAvc = false
+    private var audioOn = true
+    private var showGrid = false
+    private var frames = 0
+    private var recordStart = 0L
     private var lenses = listOf<String>()
     private var lens = 0
     private lateinit var chars: CameraCharacteristics
@@ -92,6 +114,10 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         lenses = findLenses()
         buildUi()
+        window.insetsController?.let {
+            it.hide(WindowInsets.Type.systemBars())
+            it.systemBarsBehavior = WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        }
         val needed = arrayOf(Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO)
         if (needed.any { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }) requestPermissions(needed, 1)
     }
@@ -109,62 +135,297 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
         return ids.toList()
     }
 
-    private fun button(label: String, onClick: () -> Unit) = Button(this).apply {
-        text = label
-        isAllCaps = false
-        setOnClickListener { onClick() }
+    private fun dp(v: Int) = (v * resources.displayMetrics.density).roundToInt()
+
+    private fun rounded(color: Int, radius: Int) = GradientDrawable().apply {
+        setColor(color)
+        cornerRadius = dp(radius).toFloat()
     }
 
-    private fun row(vararg views: View) = LinearLayout(this).apply {
-        views.forEach { addView(it, LinearLayout.LayoutParams(0, -2, 1f)) }
+    private fun label(value: String, size: Float = 13f, color: Int = Color.WHITE) = TextView(this).apply {
+        text = value
+        textSize = size
+        setTextColor(color)
+        gravity = Gravity.CENTER
+        typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+    }
+
+    private fun chip(value: String, selected: Boolean, onClick: () -> Unit) =
+        label(value, 13f, if (selected) Color.BLACK else Color.WHITE).apply {
+            background = rounded(if (selected) ACCENT else 0x66333333, 16)
+            setPadding(dp(14), dp(7), dp(14), dp(7))
+            setOnClickListener { onClick() }
+            layoutParams = LinearLayout.LayoutParams(-2, -2).apply { setMargins(dp(4), dp(3), dp(4), dp(3)) }
+        }
+
+    private fun shutterDrawable(): Drawable {
+        val ring = GradientDrawable().apply {
+            shape = GradientDrawable.OVAL
+            setStroke(dp(4), Color.WHITE)
+        }
+        val core = GradientDrawable().apply {
+            setColor(if (videoMode) RED else Color.WHITE)
+            cornerRadius = dp(if (recording) 6 else 40).toFloat()
+        }
+        val inset = dp(if (recording) 22 else 9)
+        return LayerDrawable(arrayOf<Drawable>(ring, core)).apply { setLayerInset(1, inset, inset, inset, inset) }
     }
 
     private fun buildUi() {
         texture = TextureView(this).also { it.surfaceTextureListener = this }
-        previewBox = FrameLayout(this).apply { addView(texture, FrameLayout.LayoutParams(-1, -1, Gravity.CENTER)) }
-        status = TextView(this).apply { setTextColor(Color.WHITE); gravity = Gravity.CENTER; textSize = 12f }
-        modeButton = button("Photo") {
-            if (!recording && !busy) { videoMode = !videoMode; updateLabels(); restart() }
+        grid = Guides(this)
+        previewBox = FrameLayout(this).apply {
+            addView(texture, FrameLayout.LayoutParams(-1, -1, Gravity.CENTER))
+            addView(grid, FrameLayout.LayoutParams(-1, -1, Gravity.CENTER))
         }
-        controlButton = button("Auto") { toggleManual() }
-        lensButton = button("Lens") {
-            if (!recording && !busy) { lens = (lens + 1) % lenses.size; manual = false; updateLabels(); restart() }
+        status = label("", 12f).apply { setShadowLayer(4f, 0f, 0f, Color.BLACK) }
+        timer = label("", 16f).apply {
+            background = rounded(RED, 6)
+            setPadding(dp(10), dp(3), dp(10), dp(3))
+            visibility = View.GONE
         }
-        rawButton = button("RAW on") { saveRaw = !saveRaw; updateLabels() }
-        sizeButton = button("4K") {
-            if (!recording) { sizeIndex = (sizeIndex + 1) % videoSizes().size; updateLabels(); restart() }
-        }
-        shutterButton = button("Capture") {
-            if (videoMode) { if (recording) stopRecording() else startRecording() } else takePhoto()
-        }
-        manualPanel = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; visibility = View.GONE }
-
-        val root = LinearLayout(this).apply {
+        topBar = LinearLayout(this).apply { setBackgroundColor(0x99000000.toInt()) }
+        panel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Color.BLACK)
-            fitsSystemWindows = true
-            addView(row(modeButton, controlButton, lensButton, rawButton, sizeButton))
-            addView(previewBox, LinearLayout.LayoutParams(-1, 0, 1f))
-            addView(status)
-            addView(manualPanel)
-            addView(shutterButton, LinearLayout.LayoutParams(-1, -2))
+            setBackgroundColor(0xB3000000.toInt())
+            setPadding(dp(12), dp(6), dp(12), dp(6))
         }
-        setContentView(root)
+        lensBar = LinearLayout(this).apply { gravity = Gravity.CENTER }
+
+        uiButton = label("", 14f).apply {
+            setOnClickListener { if (!recording && !busy) setPro(!pro) }
+        }
+        modeButton = label("", 13f).apply {
+            setOnClickListener {
+                if (!recording && !busy) {
+                    videoMode = !videoMode
+                    open = null
+                    switchCamera()
+                }
+            }
+        }
+        shutterButton = View(this).apply {
+            setOnClickListener {
+                if (videoMode) { if (recording) stopRecording() else startRecording() } else takePhoto()
+            }
+        }
+        val side = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            setBackgroundColor(Color.BLACK)
+            addView(uiButton, LinearLayout.LayoutParams(-1, 0, 1f))
+            addView(shutterButton, LinearLayout.LayoutParams(dp(72), dp(72)))
+            addView(modeButton, LinearLayout.LayoutParams(-1, 0, 1f))
+        }
+        val bottom = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            addView(status)
+            addView(lensBar)
+            addView(panel, LinearLayout.LayoutParams(-1, -2))
+        }
+        val main = FrameLayout(this).apply {
+            addView(previewBox, FrameLayout.LayoutParams(-1, -1))
+            addView(topBar, FrameLayout.LayoutParams(-1, -2, Gravity.TOP))
+            addView(timer, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply {
+                topMargin = dp(56)
+            })
+            addView(bottom, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM))
+        }
+        setContentView(LinearLayout(this).apply {
+            setBackgroundColor(Color.BLACK)
+            addView(main, LinearLayout.LayoutParams(0, -1, 1f))
+            addView(side, LinearLayout.LayoutParams(dp(100), -1))
+        })
         updateLabels()
     }
 
-    private fun updateLabels() {
-        modeButton.text = if (videoMode) "Video" else "Photo"
-        controlButton.text = if (manual) "Manual" else "Auto"
-        lensButton.text = "Cam ${lenses.getOrNull(lens) ?: "-"}"
-        rawButton.text = if (saveRaw) "RAW on" else "RAW off"
-        rawButton.isEnabled = !videoMode
-        sizeButton.text = videoSize().let { (w, h) ->
-            "${w}x$h" + (if (w * 3 == h * 4) " OG" else "") + if (mime(w, h) == "video/avc") " AVC" else ""
+    private fun setPro(on: Boolean) {
+        pro = on
+        manual = false
+        open = null
+        frames = 0
+        updateLabels()
+        updatePreview()
+    }
+
+    /** Pro mode starts from the values auto had just chosen. */
+    private fun enterManual() {
+        if (!pro || manual || !::chars.isInitialized) return
+        val caps = chars.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES) ?: intArrayOf()
+        if (CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR !in caps) {
+            pro = false
+            message("This lens has no manual controls")
+        } else {
+            val r = lastResult ?: return
+            r.get(CaptureResult.SENSOR_SENSITIVITY)?.let { iso = it }
+            r.get(CaptureResult.SENSOR_EXPOSURE_TIME)?.let { exposure = it }
+            r.get(CaptureResult.LENS_FOCUS_DISTANCE)?.let { focus = it }
+            r.get(CaptureResult.COLOR_CORRECTION_GAINS)?.let { redGain = it.red; blueGain = it.blue }
+            transform = r.get(CaptureResult.COLOR_CORRECTION_TRANSFORM)
+            manual = true
         }
-        sizeButton.isEnabled = videoMode
-        shutterButton.text = if (!videoMode) "Capture" else if (recording) "Stop" else "Record"
-        manualPanel.visibility = if (manual) View.VISIBLE else View.GONE
+        updateLabels()
+        updatePreview()
+    }
+
+    private fun lensName(id: String): String {
+        val c = manager.getCameraCharacteristics(id)
+        if (c.get(CameraCharacteristics.LENS_FACING) == CameraMetadata.LENS_FACING_FRONT) return "FRONT"
+        val focal = c.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull()
+        val sensor = c.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)
+        if (focal == null || sensor == null) return "CAM $id"
+        // 35 mm equivalent focal length
+        return "${(focal * 43.27f / hypot(sensor.width, sensor.height)).roundToInt()}mm"
+    }
+
+    private fun shutterText(ns: Long) =
+        if (ns < 500_000_000L) "1/${(1e9 / ns).roundToInt()}" else "%.1fs".format(ns / 1e9)
+
+    private fun isoText() = if (manual) "$iso"
+        else lastResult?.get(CaptureResult.SENSOR_SENSITIVITY)?.toString() ?: "-"
+
+    private fun exposureText() = if (manual) shutterText(exposure)
+        else lastResult?.get(CaptureResult.SENSOR_EXPOSURE_TIME)?.let { shutterText(it) } ?: "-"
+
+    private fun focusText() = if (focus < 0.05f) "INF" else "%.2fm".format(1 / focus)
+
+    /** Updates the numbers in place, so buttons are not rebuilt under the finger. */
+    private fun refreshValues() {
+        topBar.findViewWithTag<TextView>("iso")?.text = isoText()
+        topBar.findViewWithTag<TextView>("shutter")?.text = exposureText()
+        topBar.findViewWithTag<TextView>("focus")?.text = focusText()
+    }
+
+    private fun updateLabels() {
+        uiButton.text = if (pro) "PRO\nmanual" else "AUTO\nminimal"
+        uiButton.setTextColor(if (pro) ACCENT else Color.WHITE)
+        modeButton.text = if (videoMode) "VIDEO" else "PHOTO"
+        shutterButton.background = shutterDrawable()
+        grid.visibility = if (showGrid) View.VISIBLE else View.GONE
+        buildTopBar()
+        buildLensBar()
+        buildPanel()
+    }
+
+    private fun buildTopBar() {
+        topBar.removeAllViews()
+        fun cell(key: String, title: String, value: String) {
+            topBar.addView(LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(0, dp(5), 0, dp(5))
+                addView(label(title, 10f, 0xFF999999.toInt()))
+                addView(label(value, 14f, if (open == key) ACCENT else Color.WHITE).also { it.tag = key })
+                setOnClickListener {
+                    if (!recording || key in LIVE) {
+                        open = if (open == key) null else key
+                        updateLabels()
+                    }
+                }
+            }, LinearLayout.LayoutParams(0, -2, 1f))
+        }
+        val size = videoSize()
+        val resolution = "${size.first}x${size.second}"
+        if (videoMode) {
+            cell("res", "RES", resolution)
+            if (pro) {
+                cell("fps", "FPS", "${videoFps()}")
+                cell("codec", "CODEC", if (mime(size.first, size.second) == "video/avc") "H.264" else "HEVC")
+            }
+            cell("rate", "MBPS", "$bitrate")
+        } else cell("raw", "FORMAT", if (saveRaw) "RAW+JPG" else "JPG")
+        if (pro) {
+            cell("shutter", "SHUTTER", exposureText())
+            cell("iso", "ISO", isoText())
+            cell("focus", "FOCUS", focusText())
+            cell("wb", "WB", if (manual) "MANUAL" else "AUTO")
+            cell("more", "MORE", "...")
+        }
+    }
+
+    private fun buildLensBar() {
+        lensBar.removeAllViews()
+        if (recording) return
+        lenses.forEachIndexed { index, id ->
+            lensBar.addView(chip(lensName(id), index == lens) {
+                if (!busy && index != lens) { lens = index; open = null; switchCamera() }
+            })
+        }
+    }
+
+    private fun switchCamera() {
+        manual = false
+        frames = 0
+        lastResult = null
+        restart()
+        updateLabels()
+    }
+
+    private fun buildPanel() {
+        panel.removeAllViews()
+        panel.visibility = if (open == null) View.GONE else View.VISIBLE
+        val row = LinearLayout(this).apply { gravity = Gravity.CENTER }
+        fun choice(value: String, selected: Boolean, pick: () -> Unit) {
+            row.addView(chip(value, selected) { pick(); updateLabels() })
+        }
+        when (open) {
+            "res" -> videoSizes().forEachIndexed { i, (w, h) ->
+                choice("${w}x$h" + if (w * 3 == h * 4) " OG" else "", i == sizeIndex % videoSizes().size) {
+                    sizeIndex = i
+                    restart()
+                }
+            }
+            "fps" -> videoSize().let { (w, h) ->
+                listOf(24, 30).filter { it == 24 || encodes(w, h, it) }.forEach {
+                    choice("$it fps", it == videoFps()) { chosenFps = it; updatePreview() }
+                }
+            }
+            "codec" -> {
+                choice("HEVC", !useAvc) { useAvc = false; restart() }
+                choice("H.264", useAvc) { useAvc = true; restart() }
+            }
+            "rate" -> listOf(30, 50, 80, 100, 130).forEach {
+                choice("$it Mbps", it == bitrate) { bitrate = it }
+            }
+            "raw" -> {
+                choice("RAW + JPG", saveRaw) { saveRaw = true }
+                choice("JPG only", !saveRaw) { saveRaw = false }
+            }
+            "more" -> {
+                choice("Grid", showGrid) { showGrid = !showGrid }
+                choice("Audio", audioOn) { audioOn = !audioOn }
+            }
+            "shutter", "iso", "focus", "wb" -> if (manual) manualSliders()
+                else panel.addView(label("Waiting for manual controls"))
+        }
+        if (row.childCount > 0) panel.addView(HorizontalScrollView(this).apply {
+            isFillViewport = true
+            addView(row)
+        })
+    }
+
+    private fun manualSliders() {
+        when (open) {
+            "iso" -> chars.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)?.let { range ->
+                slider(range.lower.toDouble(), range.upper.toDouble(), iso.toDouble(), true,
+                    { "ISO ${it.roundToInt()}" }) { iso = it.roundToInt() }
+            }
+            "shutter" -> chars.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)?.let { range ->
+                val longest: Long = if (videoMode) 1_000_000_000L / videoFps() else range.upper
+                slider(range.lower.toDouble(), longest.toDouble(), exposure.toDouble(), true,
+                    { "Shutter " + shutterText(it.toLong()) }) { exposure = it.toLong() }
+            }
+            "focus" -> {
+                val nearest = chars.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f
+                if (nearest > 0f) slider(0.0, nearest.toDouble(), focus.toDouble(), false,
+                    { if (it < 0.05) "Infinity" else "%.2f m".format(1 / it) }) { focus = it.toFloat() }
+                else panel.addView(label("This lens has fixed focus"))
+            }
+            "wb" -> {
+                slider(1.0, 4.0, redGain.toDouble(), false, { "Red %.2f".format(it) }) { redGain = it.toFloat() }
+                slider(1.0, 4.0, blueGain.toDouble(), false, { "Blue %.2f".format(it) }) { blueGain = it.toFloat() }
+            }
+        }
     }
 
     private val encoders by lazy {
@@ -173,7 +434,7 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
     }
 
     /** The largest open gate size records in H.264 (AVC), everything else in HEVC. */
-    private fun mime(w: Int, h: Int) = if (w == 3264 && h == 2448) "video/avc" else "video/hevc"
+    private fun mime(w: Int, h: Int) = if (useAvc || (w == 3264 && h == 2448)) "video/avc" else "video/hevc"
 
     /**
      * Open gate (4:3) and 16:9 sizes this camera lists. 3264x2448 is offered even if the
@@ -194,7 +455,7 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
     }
 
     /** 30 fps where the encoder reports it, otherwise try 24. */
-    private fun videoFps(): Int = videoSize().let { (w, h) -> if (encodes(w, h, 30)) 30 else 24 }
+    private fun videoFps(): Int = videoSize().let { (w, h) -> if (chosenFps == 30 && !encodes(w, h, 30)) 24 else chosenFps }
 
     private fun encodes(w: Int, h: Int, fps: Int) =
         encoders.any { codec ->
@@ -206,70 +467,31 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
 
     private fun message(text: String) = runOnUiThread { status.text = text }
 
-    private fun toggleManual() {
-        if (!::chars.isInitialized) return
-        val caps = chars.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES) ?: intArrayOf()
-        if (!manual && CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR !in caps) {
-            message("This camera has no manual controls")
-            return
-        }
-        manual = !manual
-        if (manual) {
-            lastResult?.let { r ->
-                r.get(CaptureResult.SENSOR_SENSITIVITY)?.let { iso = it }
-                r.get(CaptureResult.SENSOR_EXPOSURE_TIME)?.let { exposure = it }
-                r.get(CaptureResult.LENS_FOCUS_DISTANCE)?.let { focus = it }
-                r.get(CaptureResult.COLOR_CORRECTION_GAINS)?.let { redGain = it.red; blueGain = it.blue }
-                transform = r.get(CaptureResult.COLOR_CORRECTION_TRANSFORM)
-            }
-            buildSliders()
-        }
-        updateLabels()
-        updatePreview()
-    }
-
-    private fun buildSliders() {
-        manualPanel.removeAllViews()
-        chars.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)?.let { range ->
-            slider(range.lower.toDouble(), range.upper.toDouble(), iso.toDouble(), true,
-                { "ISO ${it.roundToInt()}" }) { iso = it.roundToInt() }
-        }
-        chars.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)?.let { range ->
-            slider(range.lower.toDouble(), range.upper.toDouble(), exposure.toDouble(), true,
-                { if (it < 5e8) "Shutter 1/${(1e9 / it).roundToInt()} s" else "Shutter %.1f s".format(it / 1e9) }) {
-                exposure = it.toLong()
-            }
-        }
-        val nearest = chars.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f
-        if (nearest > 0f) slider(0.0, nearest.toDouble(), focus.toDouble(), false,
-            { if (it < 0.05) "Focus: infinity" else "Focus %.2f m".format(1 / it) }) { focus = it.toFloat() }
-        slider(1.0, 4.0, redGain.toDouble(), false, { "WB red %.2f".format(it) }) { redGain = it.toFloat() }
-        slider(1.0, 4.0, blueGain.toDouble(), false, { "WB blue %.2f".format(it) }) { blueGain = it.toFloat() }
-    }
-
     private fun slider(min: Double, max: Double, start: Double, log: Boolean,
-                       label: (Double) -> String, set: (Double) -> Unit) {
+                       format: (Double) -> String, set: (Double) -> Unit) {
         val steps = 1000
         fun value(p: Int) = if (log) min * (max / min).pow(p / steps.toDouble()) else min + (max - min) * p / steps
         val current = start.coerceIn(min, max)
         val position = if (log) ln(current / min) / ln(max / min) else (current - min) / (max - min)
-        val text = TextView(this).apply { setTextColor(Color.WHITE); textSize = 12f; this.text = label(current) }
+        val text = label(format(current))
         val bar = SeekBar(this).apply {
             this.max = steps
+            progressTintList = ColorStateList.valueOf(ACCENT)
+            thumbTintList = ColorStateList.valueOf(ACCENT)
             progress = (position * steps).roundToInt()
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(s: SeekBar, p: Int, fromUser: Boolean) {
                     if (!fromUser) return
                     set(value(p))
-                    text.text = label(value(p))
+                    text.text = format(value(p))
                     updatePreview()
+                    refreshValues()
                 }
                 override fun onStartTrackingTouch(s: SeekBar) {}
                 override fun onStopTrackingTouch(s: SeekBar) {}
             })
         }
-        manualPanel.addView(LinearLayout(this).apply {
-            setPadding(16, 0, 16, 0)
+        panel.addView(LinearLayout(this).apply {
             addView(text, LinearLayout.LayoutParams(0, -2, 1f))
             addView(bar, LinearLayout.LayoutParams(0, -2, 2f))
         })
@@ -313,13 +535,12 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
     }
 
     @SuppressLint("MissingPermission")
-    private fun open() {
+    private fun openCamera() {
         if (!resumed || opening || device != null || !texture.isAvailable) return
         if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) return
         try {
             val id = lenses[lens]
             chars = manager.getCameraCharacteristics(id)
-            sizePreview()
             updateLabels()
             opening = true
             manager.openCamera(id, mainExecutor, object : CameraDevice.StateCallback() {
@@ -358,12 +579,32 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
     }
 
     private fun sizePreview() {
-        previewBox.post {
-            val (w, h) = previewWidthHeight()
-            // Portrait screen, so the camera's long side is vertical
-            val scale = minOf(previewBox.width / h.toFloat(), previewBox.height / w.toFloat())
-            texture.layoutParams = FrameLayout.LayoutParams((h * scale).toInt(), (w * scale).toInt(), Gravity.CENTER)
-        }
+        if (!::chars.isInitialized || previewBox.width == 0) return
+        val (w, h) = previewWidthHeight()
+        val scale = minOf(previewBox.width / w.toFloat(), previewBox.height / h.toFloat())
+        val vw = (w * scale).toInt()
+        val vh = (h * scale).toInt()
+        texture.layoutParams = FrameLayout.LayoutParams(vw, vh, Gravity.CENTER)
+        grid.layoutParams = FrameLayout.LayoutParams(vw, vh, Gravity.CENTER)
+        texture.post { rotatePreview() }
+    }
+
+    /** The camera delivers a portrait-oriented picture; turn it to match the landscape screen. */
+    private fun rotatePreview() {
+        if (!::chars.isInitialized) return
+        val (w, h) = previewWidthHeight()
+        val vw = texture.width.toFloat()
+        val vh = texture.height.toFloat()
+        val turn = display?.rotation ?: Surface.ROTATION_90
+        val view = RectF(0f, 0f, vw, vh)
+        val buffer = RectF(0f, 0f, h.toFloat(), w.toFloat())
+        buffer.offset(view.centerX() - buffer.centerX(), view.centerY() - buffer.centerY())
+        val matrix = Matrix()
+        matrix.setRectToRect(view, buffer, Matrix.ScaleToFit.FILL)
+        val scale = maxOf(vh / h, vw / w)
+        matrix.postScale(scale, scale, view.centerX(), view.centerY())
+        matrix.postRotate(90f * (turn - 2), view.centerX(), view.centerY())
+        texture.setTransform(matrix)
     }
 
     private fun largest(format: Int) = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
@@ -393,6 +634,13 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
     }
 
     private fun startPreview() {
+        sizePreview()
+        // Runs after the layout pass, so the buffer size set next is not overwritten
+        previewBox.post { configurePreview() }
+    }
+
+    private fun configurePreview() {
+        if (device == null) return
         val st = texture.surfaceTexture ?: return
         val (w, h) = previewWidthHeight()
         st.setDefaultBufferSize(w, h)
@@ -435,7 +683,12 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
             applySettings(b)
             s.setRepeatingRequest(b.build(), object : CameraCaptureSession.CaptureCallback() {
                 override fun onCaptureCompleted(s: CameraCaptureSession, r: CaptureRequest, result: TotalCaptureResult) {
-                    if (!manual) lastResult = result
+                    if (!manual) {
+                        lastResult = result
+                        frames++
+                        if (pro && frames == 20) runOnUiThread { enterManual() }
+                        else if (frames % 15 == 0) runOnUiThread { refreshValues() }
+                    }
                 }
             }, handler)
         } catch (e: Exception) {
@@ -547,7 +800,7 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
             }
             videoUri = contentResolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values)!!
             videoFd = contentResolver.openFileDescriptor(videoUri!!, "rw")!!
-            val audio = checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+            val audio = audioOn && checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
             val r = MediaRecorder(this)
             recorder = r
             if (audio) r.setAudioSource(MediaRecorder.AudioSource.CAMCORDER)
@@ -562,7 +815,7 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
                 MediaCodecInfo.CodecProfileLevel.AVCLevel51)
             r.setVideoSize(width, height)
             r.setVideoFrameRate(videoFps())
-            r.setVideoEncodingBitRate(if (width * height > 6_000_000) 80_000_000 else if (height >= 1440) 45_000_000 else 30_000_000)
+            r.setVideoEncodingBitRate(bitrate * 1_000_000)
             if (audio) {
                 r.setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
                 r.setAudioSamplingRate(48000)
@@ -575,11 +828,15 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
             session?.close()
             session = null
             recording = true
+            open = null
             updateLabels()
             createSession(listOf(previewSurface!!, r.surface)) {
                 updatePreview()
                 try {
                     r.start()
+                    recordStart = SystemClock.elapsedRealtime()
+                    timer.visibility = View.VISIBLE
+                    tick()
                     message("Recording")
                 } catch (e: Exception) {
                     message("Record failed: ${e.message}")
@@ -594,6 +851,7 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
 
     private fun stopRecording() {
         recording = false
+        timer.visibility = View.GONE
         var ok = false
         try {
             session?.stopRepeating()
@@ -605,14 +863,37 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
         recorder = null
         videoFd?.close()
         videoFd = null
-        videoUri?.let { if (ok) publish(it) else contentResolver.delete(it, null, null) }
+        var measured = ""
+        videoUri?.let {
+            if (ok) {
+                publish(it)
+                measured = measuredBitrate(it)
+            } else contentResolver.delete(it, null, null)
+        }
         videoUri = null
         updateLabels()
-        if (ok) message("Video saved")
+        if (ok) message("Video saved $measured")
         else if (!status.text.startsWith("Record failed")) message("Record failed: no video saved")
         session?.close()
         session = null
         if (resumed) startPreview()
+    }
+
+    private fun tick() {
+        if (!recording) return
+        val seconds = (SystemClock.elapsedRealtime() - recordStart) / 1000
+        timer.text = "%02d:%02d".format(seconds / 60, seconds % 60)
+        timer.postDelayed({ tick() }, 500)
+    }
+
+    private fun measuredBitrate(uri: Uri): String = try {
+        MediaMetadataRetriever().use { m ->
+            m.setDataSource(this, uri)
+            val bits = m.extractMetadata(MediaMetadataRetriever.METADATA_KEY_BITRATE)!!.toLong()
+            "at ${bits / 1_000_000} Mbps (set $bitrate)"
+        }
+    } catch (e: Exception) {
+        ""
     }
 
     private fun closeReaders() {
@@ -639,14 +920,14 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
 
     private fun restart() {
         close()
-        open()
+        openCamera()
     }
 
     override fun onResume() {
         super.onResume()
         resumed = true
         orientationListener.enable()
-        open()
+        openCamera()
     }
 
     override fun onPause() {
@@ -661,10 +942,27 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
         super.onDestroy()
     }
 
-    override fun onRequestPermissionsResult(code: Int, permissions: Array<out String>, results: IntArray) = open()
+    override fun onRequestPermissionsResult(code: Int, permissions: Array<out String>, results: IntArray) = openCamera()
 
-    override fun onSurfaceTextureAvailable(s: SurfaceTexture, w: Int, h: Int) = open()
-    override fun onSurfaceTextureSizeChanged(s: SurfaceTexture, w: Int, h: Int) {}
+    override fun onSurfaceTextureAvailable(s: SurfaceTexture, w: Int, h: Int) = openCamera()
+    override fun onSurfaceTextureSizeChanged(s: SurfaceTexture, w: Int, h: Int) = rotatePreview()
     override fun onSurfaceTextureDestroyed(s: SurfaceTexture) = true
     override fun onSurfaceTextureUpdated(s: SurfaceTexture) {}
+}
+
+private val ACCENT = 0xFFFFB300.toInt()
+private val RED = 0xFFE53935.toInt()
+/** Settings that may be changed while recording. */
+private val LIVE = setOf("shutter", "iso", "focus", "wb")
+
+/** Rule-of-thirds guide lines. */
+class Guides(context: android.content.Context) : View(context) {
+    private val paint = Paint().apply { color = 0x66FFFFFF; strokeWidth = 2f }
+
+    override fun onDraw(canvas: Canvas) {
+        for (i in 1..2) {
+            canvas.drawLine(width * i / 3f, 0f, width * i / 3f, height.toFloat(), paint)
+            canvas.drawLine(0f, height * i / 3f, width.toFloat(), height * i / 3f, paint)
+        }
+    }
 }
