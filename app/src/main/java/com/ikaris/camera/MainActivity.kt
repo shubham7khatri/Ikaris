@@ -55,11 +55,11 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
     private lateinit var root: FrameLayout
     private lateinit var texture: TextureView
     private lateinit var grid: Guides
-    private lateinit var overlay: FrameLayout
+    private lateinit var controls: FrameLayout
     private lateinit var level: Level
     private lateinit var histogram: Histogram
 
-    // Views rebuilt with the overlay
+    // Views rebuilt with the controls
     private var status: TextView? = null
     private var timer: TextView? = null
     private var shutterButton: View? = null
@@ -153,17 +153,17 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
         grid = Guides(this).apply { visibility = View.GONE }
         level = Level(this)
         histogram = Histogram(this)
-        overlay = FrameLayout(this)
+        controls = FrameLayout(this)
         root = FrameLayout(this).apply {
             setBackgroundColor(Color.BLACK)
             addView(texture, FrameLayout.LayoutParams(-1, -1, Gravity.CENTER))
             addView(grid, FrameLayout.LayoutParams(-1, -1, Gravity.CENTER))
-            addView(overlay, FrameLayout.LayoutParams(-1, -1))
+            addView(controls, FrameLayout.LayoutParams(-1, -1))
             addOnLayoutChangeListener { _, l, t, r, b, ol, ot, orr, ob ->
                 if (r - l != orr - ol || b - t != ob - ot) post { sizePreview() }
             }
         }
-        overlay.setOnApplyWindowInsetsListener { v, insets ->
+        controls.setOnApplyWindowInsetsListener { v, insets ->
             val cut = insets.getInsets(WindowInsets.Type.displayCutout())
             v.setPadding(cut.left, cut.top, cut.right, cut.bottom)
             insets
@@ -331,7 +331,7 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
     }
 
     private fun buildOverlay() {
-        overlay.removeAllViews()
+        controls.removeAllViews()
         detach(level)
         detach(histogram)
         val tall = portrait
@@ -436,9 +436,9 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
             buttons.add(flipButton, dp(52), dp(52))
             buttons.setPadding(dp(24), 0, dp(24), dp(8))
             bottom.add(buttons, -1, -2)
-            overlay.addView(bottom, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM))
-            overlay.addView(top, FrameLayout.LayoutParams(-1, -2, Gravity.TOP))
-            overlay.addView(rail, FrameLayout.LayoutParams(-2, -2, Gravity.START or Gravity.CENTER_VERTICAL).apply {
+            controls.addView(bottom, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM))
+            controls.addView(top, FrameLayout.LayoutParams(-1, -2, Gravity.TOP))
+            controls.addView(rail, FrameLayout.LayoutParams(-2, -2, Gravity.START or Gravity.CENTER_VERTICAL).apply {
                 leftMargin = dp(8); bottomMargin = dp(80)
             })
         } else {
@@ -461,12 +461,12 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
             val all = linear(false)
             all.addView(left, LinearLayout.LayoutParams(0, -1, 1f))
             all.addView(side, LinearLayout.LayoutParams(-2, -1))
-            overlay.addView(all, FrameLayout.LayoutParams(-1, -1))
+            controls.addView(all, FrameLayout.LayoutParams(-1, -1))
         }
-        overlay.addView(clock, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply {
+        controls.addView(clock, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply {
             topMargin = dp(60)
         })
-        if (showHistogram) overlay.addView(histogram,
+        if (showHistogram) controls.addView(histogram,
             FrameLayout.LayoutParams(dp(128), dp(64), Gravity.TOP or Gravity.END).apply {
                 topMargin = dp(60); rightMargin = dp(if (tall) 12 else 170)
             })
@@ -604,7 +604,7 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
 
     private fun refreshValues() {
         listOf("iso", "shutter", "focus", "wb", "tint").forEach {
-            overlay.findViewWithTag<TextView>(it)?.text = valueText(it)
+            controls.findViewWithTag<TextView>(it)?.text = valueText(it)
         }
     }
 
