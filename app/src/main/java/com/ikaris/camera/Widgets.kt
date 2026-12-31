@@ -148,3 +148,27 @@ fun boxBlur(source: IntArray, width: Int, height: Int, reach: Int): IntArray {
     }
     return pass(pass(source, 1, 0), 0, 1)
 }
+
+/** Red marks on sharp edges, drawn over the preview. */
+class Peaking(context: Context, private val rotate: Matrix) : View(context) {
+    var image: Bitmap? = null
+        set(value) { field = value; invalidate() }
+    private val paint = Paint()
+    override fun onDraw(canvas: Canvas) {
+        val marks = image ?: return
+        canvas.concat(rotate)
+        canvas.drawBitmap(marks, null, RectF(0f, 0f, width.toFloat(), height.toFloat()), paint)
+    }
+}
+
+/** Marks pixels whose brightness differs sharply from their neighbours. */
+fun edges(source: IntArray, size: Int): IntArray {
+    val marks = IntArray(source.size)
+    fun green(i: Int) = source[i] shr 8 and 255
+    for (y in 1 until size - 1) for (x in 1 until size - 1) {
+        val i = y * size + x
+        val strength = 4 * green(i) - green(i - 1) - green(i + 1) - green(i - size) - green(i + size)
+        if (kotlin.math.abs(strength) > 36) marks[i] = 0xFFFF2D2D.toInt()
+    }
+    return marks
+}
