@@ -16,6 +16,7 @@ import android.hardware.camera2.params.SessionConfiguration
 import android.media.ExifInterface
 import android.media.Image
 import android.media.ImageReader
+import android.media.MediaCodecInfo
 import android.media.MediaCodecList
 import android.media.MediaRecorder
 import android.net.Uri
@@ -158,7 +159,9 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
         lensButton.text = "Cam ${lenses.getOrNull(lens) ?: "-"}"
         rawButton.text = if (saveRaw) "RAW on" else "RAW off"
         rawButton.isEnabled = !videoMode
-        sizeButton.text = videoSize().let { (w, h) -> "${w}x$h" + if (w * 3 == h * 4) " OG" else "" }
+        sizeButton.text = videoSize().let { (w, h) ->
+            "${w}x$h" + (if (w * 3 == h * 4) " OG" else "") + if (mime(w, h) == "video/avc") " AVC" else ""
+        }
         sizeButton.isEnabled = videoMode
         shutterButton.text = if (!videoMode) "Capture" else if (recording) "Stop" else "Record"
         manualPanel.visibility = if (manual) View.VISIBLE else View.GONE
@@ -166,9 +169,11 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
 
     private val encoders by lazy {
         MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
-            .filter { it.isEncoder && it.isHardwareAccelerated && "video/hevc" in it.supportedTypes }
-            .mapNotNull { it.getCapabilitiesForType("video/hevc").videoCapabilities }
+            .filter { it.isEncoder && it.isHardwareAccelerated }
     }
+
+    /** The largest open gate size records in H.264 (AVC), everything else in HEVC. */
+    private fun mime(w: Int, h: Int) = if (w == 3264 && h == 2448) "video/avc" else "video/hevc"
 
     /**
      * Open gate (4:3) and 16:9 sizes this camera lists. 3264x2448 is offered even if the
@@ -192,7 +197,10 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
     private fun videoFps(): Int = videoSize().let { (w, h) -> if (encodes(w, h, 30)) 30 else 24 }
 
     private fun encodes(w: Int, h: Int, fps: Int) =
-        encoders.any { it.areSizeAndRateSupported(w, h, fps.toDouble()) }
+        encoders.any { codec ->
+            mime(w, h) in codec.supportedTypes && codec.getCapabilitiesForType(mime(w, h))
+                .videoCapabilities?.areSizeAndRateSupported(w, h, fps.toDouble()) == true
+        }
 
     private fun videoSize() = videoSizes().let { it[sizeIndex % it.size] }
 
@@ -546,8 +554,12 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
             r.setVideoSource(MediaRecorder.VideoSource.SURFACE)
             r.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
             r.setOutputFile(videoFd!!.fileDescriptor)
-            r.setVideoEncoder(MediaRecorder.VideoEncoder.HEVC)
             val (width, height) = videoSize()
+            val avc = mime(width, height) == "video/avc"
+            r.setVideoEncoder(if (avc) MediaRecorder.VideoEncoder.H264 else MediaRecorder.VideoEncoder.HEVC)
+            // 8 MP at 30 fps needs H.264 High profile, level 5.1
+            if (avc) r.setVideoEncodingProfileLevel(MediaCodecInfo.CodecProfileLevel.AVCProfileHigh,
+                MediaCodecInfo.CodecProfileLevel.AVCLevel51)
             r.setVideoSize(width, height)
             r.setVideoFrameRate(videoFps())
             r.setVideoEncodingBitRate(if (width * height > 6_000_000) 80_000_000 else if (height >= 1440) 45_000_000 else 30_000_000)
