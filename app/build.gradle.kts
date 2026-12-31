@@ -3,10 +3,10 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 android {
-    namespace = "com.ikaris.cameracheck"
+    namespace = "com.ikaris.camera"
     compileSdk = 35
     defaultConfig {
-        applicationId = "com.ikaris.cameracheck"
+        applicationId = "com.ikaris.camera"
         minSdk = 33
         targetSdk = 35
         versionCode = 1
