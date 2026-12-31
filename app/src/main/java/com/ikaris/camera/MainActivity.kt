@@ -16,6 +16,7 @@ import android.hardware.camera2.params.SessionConfiguration
 import android.media.ExifInterface
 import android.media.Image
 import android.media.ImageReader
+import android.media.MediaCodecList
 import android.media.MediaRecorder
 import android.net.Uri
 import android.os.*
@@ -58,7 +59,7 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
     private var videoMode = false
     private var manual = false
     private var saveRaw = true
-    private var fourK = true
+    private var sizeIndex = 0
     @Volatile private var recording = false
     private var busy = false
     private var opening = false
@@ -130,7 +131,7 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
         }
         rawButton = button("RAW on") { saveRaw = !saveRaw; updateLabels() }
         sizeButton = button("4K") {
-            if (!recording) { fourK = !fourK; updateLabels(); restart() }
+            if (!recording) { sizeIndex = (sizeIndex + 1) % videoSizes().size; updateLabels(); restart() }
         }
         shutterButton = button("Capture") {
             if (videoMode) { if (recording) stopRecording() else startRecording() } else takePhoto()
@@ -157,11 +158,35 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
         lensButton.text = "Cam ${lenses.getOrNull(lens) ?: "-"}"
         rawButton.text = if (saveRaw) "RAW on" else "RAW off"
         rawButton.isEnabled = !videoMode
-        sizeButton.text = if (fourK) "4K" else "1080p"
+        sizeButton.text = videoSize().let { (w, h) -> "${w}x$h" }
         sizeButton.isEnabled = videoMode
         shutterButton.text = if (!videoMode) "Capture" else if (recording) "Stop" else "Record"
         manualPanel.visibility = if (manual) View.VISIBLE else View.GONE
     }
+
+    private val encoders by lazy {
+        MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
+            .filter { it.isEncoder && it.isHardwareAccelerated && "video/hevc" in it.supportedTypes }
+            .mapNotNull { it.getCapabilitiesForType("video/hevc").videoCapabilities }
+    }
+
+    /** Sizes that both this camera and the HEVC encoder accept at 30 fps, full 4:3 first. */
+    private fun videoSizes(): List<Pair<Int, Int>> {
+        val fallback = listOf(1920 to 1080)
+        if (!::chars.isInitialized) return fallback
+        val sizes = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+            ?.getOutputSizes(MediaRecorder::class.java) ?: return fallback
+        val full = sizes.filter { s -> s.width * 3 == s.height * 4 && encodes(s.width, s.height) }
+            .maxByOrNull { it.width }
+        val wide = listOf(3840 to 2160, 2560 to 1440, 1920 to 1080).filter { (w, h) ->
+            sizes.any { it.width == w && it.height == h } && encodes(w, h)
+        }
+        return (listOfNotNull(full?.let { it.width to it.height }) + wide).ifEmpty { fallback }
+    }
+
+    private fun encodes(w: Int, h: Int) = encoders.any { it.areSizeAndRateSupported(w, h, 30.0) }
+
+    private fun videoSize() = videoSizes().let { it[sizeIndex % it.size] }
 
     private fun message(text: String) = runOnUiThread { status.text = text }
 
@@ -272,6 +297,7 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
             val id = lenses[lens]
             chars = manager.getCameraCharacteristics(id)
             sizePreview()
+            updateLabels()
             opening = true
             manager.openCamera(id, mainExecutor, object : CameraDevice.StateCallback() {
                 override fun onOpened(camera: CameraDevice) {
@@ -298,12 +324,14 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
         }
     }
 
-    private fun previewWidthHeight(): Pair<Int, Int> = if (videoMode) 1920 to 1080 else {
-        val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)!!
-        val size = map.getOutputSizes(SurfaceTexture::class.java)
-            .filter { it.width <= 1920 && it.width * 3 == it.height * 4 }
-            .maxByOrNull { it.width } ?: map.getOutputSizes(SurfaceTexture::class.java)[0]
-        size.width to size.height
+    /** Preview matches the shape of what is being recorded (4:3 for photos). */
+    private fun previewWidthHeight(): Pair<Int, Int> {
+        val (vw, vh) = if (videoMode) videoSize() else 4 to 3
+        val all = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)!!
+            .getOutputSizes(SurfaceTexture::class.java)
+        val size = all.filter { it.width.toLong() * vh == it.height.toLong() * vw && it.height <= 1080 }
+            .maxByOrNull { it.width } ?: all[0]
+        return size.width to size.height
     }
 
     private fun sizePreview() {
@@ -496,12 +524,10 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
             r.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
             r.setOutputFile(videoFd!!.fileDescriptor)
             r.setVideoEncoder(MediaRecorder.VideoEncoder.HEVC)
-            // Not every camera offers 4K (the front one does not)
-            val use4k = fourK && chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)!!
-                .getOutputSizes(MediaRecorder::class.java).any { it.width == 3840 && it.height == 2160 }
-            r.setVideoSize(if (use4k) 3840 else 1920, if (use4k) 2160 else 1080)
+            val (width, height) = videoSize()
+            r.setVideoSize(width, height)
             r.setVideoFrameRate(30)
-            r.setVideoEncodingBitRate(if (use4k) 80_000_000 else 30_000_000)
+            r.setVideoEncodingBitRate(if (width * height > 6_000_000) 80_000_000 else if (height >= 1440) 45_000_000 else 30_000_000)
             if (audio) {
                 r.setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
                 r.setAudioSamplingRate(48000)
