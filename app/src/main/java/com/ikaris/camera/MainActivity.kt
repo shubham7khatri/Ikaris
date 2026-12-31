@@ -158,7 +158,7 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
         lensButton.text = "Cam ${lenses.getOrNull(lens) ?: "-"}"
         rawButton.text = if (saveRaw) "RAW on" else "RAW off"
         rawButton.isEnabled = !videoMode
-        sizeButton.text = videoSize().let { (w, h) -> "${w}x$h" }
+        sizeButton.text = videoSize().let { (w, h) -> "${w}x$h" + if (w * 3 == h * 4) " OG" else "" }
         sizeButton.isEnabled = videoMode
         shutterButton.text = if (!videoMode) "Capture" else if (recording) "Stop" else "Record"
         manualPanel.visibility = if (manual) View.VISIBLE else View.GONE
@@ -170,21 +170,29 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
             .mapNotNull { it.getCapabilitiesForType("video/hevc").videoCapabilities }
     }
 
-    /** Sizes that both this camera and the HEVC encoder accept at 30 fps, full 4:3 first. */
+    /**
+     * Open gate (4:3) and 16:9 sizes this camera lists. 3264x2448 is offered even if the
+     * encoder does not report it, so it can be tried; it then goes last in the list.
+     */
     private fun videoSizes(): List<Pair<Int, Int>> {
         val fallback = listOf(1920 to 1080)
         if (!::chars.isInitialized) return fallback
         val sizes = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
             ?.getOutputSizes(MediaRecorder::class.java) ?: return fallback
-        val full = sizes.filter { s -> s.width * 3 == s.height * 4 && encodes(s.width, s.height) }
-            .maxByOrNull { it.width }
-        val wide = listOf(3840 to 2160, 2560 to 1440, 1920 to 1080).filter { (w, h) ->
-            sizes.any { it.width == w && it.height == h } && encodes(w, h)
-        }
-        return (listOfNotNull(full?.let { it.width to it.height }) + wide).ifEmpty { fallback }
+        fun listed(p: Pair<Int, Int>) = sizes.any { it.width == p.first && it.height == p.second }
+        fun reported(p: Pair<Int, Int>) = encodes(p.first, p.second, 30) || encodes(p.first, p.second, 24)
+        val big = (3264 to 2448).takeIf { listed(it) }
+        val others = listOf(1920 to 1440, 3840 to 2160, 2560 to 1440, 1920 to 1080)
+            .filter { listed(it) && reported(it) }
+        val all = if (big != null && reported(big)) listOf(big) + others else others + listOfNotNull(big)
+        return all.ifEmpty { fallback }
     }
 
-    private fun encodes(w: Int, h: Int) = encoders.any { it.areSizeAndRateSupported(w, h, 30.0) }
+    /** 30 fps where the encoder reports it, otherwise try 24. */
+    private fun videoFps(): Int = videoSize().let { (w, h) -> if (encodes(w, h, 30)) 30 else 24 }
+
+    private fun encodes(w: Int, h: Int, fps: Int) =
+        encoders.any { it.areSizeAndRateSupported(w, h, fps.toDouble()) }
 
     private fun videoSize() = videoSizes().let { it[sizeIndex % it.size] }
 
@@ -263,12 +271,13 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
         val afModes = chars.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES) ?: intArrayOf()
         b.set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO)
         if (manual) {
-            // Video is fixed at 30 fps, so the shutter cannot be slower than 1/30
-            val time = if (videoMode) exposure.coerceAtMost(33_333_333L) else exposure
+            // In video the shutter cannot be slower than one frame
+            val frame = if (videoMode) 1_000_000_000L / videoFps() else 33_333_333L
+            val time = if (videoMode) exposure.coerceAtMost(frame) else exposure
             b.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF)
             b.set(CaptureRequest.SENSOR_SENSITIVITY, iso)
             b.set(CaptureRequest.SENSOR_EXPOSURE_TIME, time)
-            b.set(CaptureRequest.SENSOR_FRAME_DURATION, maxOf(33_333_333L, time))
+            b.set(CaptureRequest.SENSOR_FRAME_DURATION, maxOf(frame, time))
             if (CameraMetadata.CONTROL_AF_MODE_OFF in afModes) {
                 b.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_OFF)
                 b.set(CaptureRequest.LENS_FOCUS_DISTANCE, focus)
@@ -285,7 +294,13 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
             val af = if (videoMode) CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_VIDEO
                      else CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE
             if (af in afModes) b.set(CaptureRequest.CONTROL_AF_MODE, af)
-            if (videoMode) b.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, android.util.Range(30, 30))
+            if (videoMode) {
+                val fps = videoFps()
+                val ranges = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
+                val range = ranges?.firstOrNull { it.lower == fps && it.upper == fps }
+                    ?: ranges?.firstOrNull { it.lower == fps }
+                range?.let { b.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, it) }
+            }
         }
     }
 
@@ -357,7 +372,12 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
                         session = s
                         ready(s)
                     }
-                    override fun onConfigureFailed(s: CameraCaptureSession) = message("Camera setup failed")
+                    override fun onConfigureFailed(s: CameraCaptureSession) {
+                        if (recording) {
+                            message("Record failed: camera rejected this size")
+                            stopRecording()
+                        } else message("Camera setup failed")
+                    }
                 }))
         } catch (e: Exception) {
             message("Camera setup failed: ${e.message}")
@@ -389,7 +409,10 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
                 }
             }
         }
-        createSession(surfaces) { updatePreview(); message("Ready") }
+        createSession(surfaces) {
+            updatePreview()
+            if (!status.text.startsWith("Record failed")) message("Ready")
+        }
     }
 
     private fun updatePreview() {
@@ -526,7 +549,7 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
             r.setVideoEncoder(MediaRecorder.VideoEncoder.HEVC)
             val (width, height) = videoSize()
             r.setVideoSize(width, height)
-            r.setVideoFrameRate(30)
+            r.setVideoFrameRate(videoFps())
             r.setVideoEncodingBitRate(if (width * height > 6_000_000) 80_000_000 else if (height >= 1440) 45_000_000 else 30_000_000)
             if (audio) {
                 r.setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
@@ -574,6 +597,7 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
         videoUri = null
         updateLabels()
         if (ok) message("Video saved")
+        else if (!status.text.startsWith("Record failed")) message("Record failed: no video saved")
         session?.close()
         session = null
         if (resumed) startPreview()
