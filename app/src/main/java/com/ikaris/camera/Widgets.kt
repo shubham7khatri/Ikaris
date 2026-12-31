@@ -2,17 +2,47 @@ package com.ikaris.camera
 
 import android.content.Context
 import android.graphics.Canvas
+import android.graphics.drawable.Drawable
+import android.graphics.RectF
+import android.graphics.PixelFormat
+import android.graphics.Path
+import android.graphics.Matrix
+import android.graphics.ColorFilter
+import android.graphics.Bitmap
 import android.graphics.Paint
 import android.view.View
 import kotlin.math.pow
 
-/** Rule-of-thirds guide lines. */
+/** Black bars for the chosen aspect ratio, plus optional rule-of-thirds lines. */
 class Guides(context: Context) : View(context) {
-    private val paint = Paint().apply { color = 0x66FFFFFF; strokeWidth = 2f }
+    var lines = false
+    var matte = 0f // long side / short side, 0 for none
+    private val paint = Paint()
+
     override fun onDraw(canvas: Canvas) {
+        var w = width.toFloat()
+        var h = height.toFloat()
+        if (matte > 0f) {
+            val wanted = if (width >= height) matte else 1f / matte
+            if (w / h > wanted) w = h * wanted else h = w / wanted
+        }
+        val left = (width - w) / 2
+        val top = (height - h) / 2
+        paint.color = 0xFF000000.toInt()
+        if (top > 0.5f) {
+            canvas.drawRect(0f, 0f, width.toFloat(), top, paint)
+            canvas.drawRect(0f, top + h, width.toFloat(), height.toFloat(), paint)
+        }
+        if (left > 0.5f) {
+            canvas.drawRect(0f, 0f, left, height.toFloat(), paint)
+            canvas.drawRect(left + w, 0f, width.toFloat(), height.toFloat(), paint)
+        }
+        if (!lines) return
+        paint.color = 0x66FFFFFF
+        paint.strokeWidth = 2f
         for (i in 1..2) {
-            canvas.drawLine(width * i / 3f, 0f, width * i / 3f, height.toFloat(), paint)
-            canvas.drawLine(0f, height * i / 3f, width.toFloat(), height * i / 3f, paint)
+            canvas.drawLine(left + w * i / 3, top, left + w * i / 3, top + h, paint)
+            canvas.drawLine(left, top + h * i / 3, left + w, top + h * i / 3, paint)
         }
     }
 }
@@ -53,4 +83,68 @@ object LogCurve {
     private const val K = 60f
     fun encode(linear: Float) = (kotlin.math.ln(1f + K * linear) / kotlin.math.ln(1f + K))
     fun decode(value: Float) = ((1f + K).pow(value) - 1f) / K
+}
+
+class FrostDrawable(private val host: View, private val behind: View, private val image: () -> Bitmap?,
+                    private val rotate: Matrix, private val radius: Float, private val tintColor: Int,
+                    private val line: Float) : Drawable() {
+    private val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+    private val shape = Path()
+    private val area = RectF()
+    private val here = IntArray(2)
+    private val there = IntArray(2)
+
+    override fun draw(canvas: Canvas) {
+        area.set(bounds)
+        val round = minOf(radius, area.height() / 2, area.width() / 2)
+        shape.reset()
+        shape.addRoundRect(area, round, round, Path.Direction.CW)
+        canvas.save()
+        canvas.clipPath(shape)
+        canvas.drawColor(0xFF15181C.toInt())
+        image()?.let {
+            host.getLocationInWindow(here)
+            behind.getLocationInWindow(there)
+            canvas.save()
+            canvas.translate((there[0] - here[0]).toFloat(), (there[1] - here[1]).toFloat())
+            canvas.clipRect(0, 0, behind.width, behind.height)
+            canvas.concat(rotate)
+            paint.alpha = 255
+            canvas.drawBitmap(it, null, RectF(0f, 0f, behind.width.toFloat(), behind.height.toFloat()), paint)
+            canvas.restore()
+        }
+        canvas.drawColor(tintColor)
+        canvas.restore()
+        paint.style = Paint.Style.STROKE
+        paint.strokeWidth = line
+        paint.color = 0x40FFFFFF
+        canvas.drawRoundRect(area, round, round, paint)
+        paint.style = Paint.Style.FILL
+        paint.color = 0xFF000000.toInt()
+    }
+
+    override fun setAlpha(alpha: Int) {}
+    override fun setColorFilter(filter: ColorFilter?) {}
+    @Deprecated("Required by Drawable")
+    override fun getOpacity() = PixelFormat.TRANSLUCENT
+}
+
+/** Simple two-pass box blur of a small ARGB image. */
+fun boxBlur(source: IntArray, width: Int, height: Int, reach: Int): IntArray {
+    fun pass(input: IntArray, dx: Int, dy: Int) = IntArray(input.size) { index ->
+        val x = index % width
+        val y = index / width
+        var r = 0
+        var g = 0
+        var b = 0
+        for (k in -reach..reach) {
+            val p = input[(y + k * dy).coerceIn(0, height - 1) * width + (x + k * dx).coerceIn(0, width - 1)]
+            r += p shr 16 and 255
+            g += p shr 8 and 255
+            b += p and 255
+        }
+        val n = reach * 2 + 1
+        (255 shl 24) or (r / n shl 16) or (g / n shl 8) or (b / n)
+    }
+    return pass(pass(source, 1, 0), 0, 1)
 }

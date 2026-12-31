@@ -10,6 +10,7 @@ import android.content.pm.PackageManager
 import android.content.res.ColorStateList
 import android.content.res.Configuration
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.graphics.ImageFormat
 import android.graphics.Matrix
@@ -40,6 +41,7 @@ import android.util.Range
 import android.util.Size
 import android.view.*
 import android.widget.*
+import java.io.ByteArrayInputStream
 import java.io.OutputStream
 import kotlin.math.*
 
@@ -92,6 +94,17 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
     private var showHistogram = false
     private var rotationSetting = 0
     private var sizeIndex = 0
+    private var videoRatio = 0f // 0 keeps the shape of the chosen size
+    private var photoRatio = 0f
+    private var cropPipe: CropPipe? = null
+    private val previewMatrix = Matrix()
+    private var frostImage: Bitmap? = null
+    private val frosted = ArrayList<View>()
+    private var steadyAf = true
+    private var holding = false
+    private var heldFocus = 0f
+    private var settled = 0
+    private var heldPattern: FloatArray? = null
     private var panel: String? = null
     private var message = ""
     @Volatile private var recording = false
@@ -150,7 +163,7 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
         lastBackLens = lens
 
         texture = TextureView(this).also { it.surfaceTextureListener = this }
-        grid = Guides(this).apply { visibility = View.GONE }
+        grid = Guides(this)
         level = Level(this)
         histogram = Histogram(this)
         controls = FrameLayout(this)
@@ -285,6 +298,29 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
         setStroke(dp(1), 0x40FFFFFF)
     }
 
+    /** Glass that shows a blurred copy of whatever part of the preview is behind it. */
+    private fun frost(view: View, radius: Int, tintColor: Int = 0x66101418) {
+        view.background = FrostDrawable(view, texture, { frostImage }, previewMatrix, dp(radius).toFloat(),
+            tintColor, dp(1).toFloat())
+        frosted.add(view)
+    }
+
+    private fun ratios() = if (videoMode)
+        listOf("Full" to 0f, "16:9" to 16f / 9, "1:1" to 1f, "1.85" to 1.85f, "2.35" to 2.35f,
+            "2.37" to 2.37f, "2.39" to 2.39f, "2.76" to 2.76f)
+    else listOf("4:3" to 0f, "3:2" to 1.5f, "16:9" to 16f / 9, "1:1" to 1f, "2.35" to 2.35f,
+            "2.37" to 2.37f, "2.39" to 2.39f, "2.76" to 2.76f)
+
+    private fun ratio() = if (videoMode) videoRatio else photoRatio
+
+    /** Centre crop of the camera size, in multiples of 16 for the encoder. */
+    private fun cropSize(width: Int, height: Int, wanted: Float): Pair<Int, Int> {
+        if (wanted == 0f) return width to height
+        fun aligned(v: Float) = (v / 16).roundToInt() * 16
+        return if (wanted > width / height.toFloat() + 0.001f) width to minOf(height, aligned(width / wanted))
+        else minOf(width, aligned(height * wanted)) to height
+    }
+
     private fun label(value: String, size: Float = 13f, color: Int = Color.WHITE) = TextView(this).apply {
         text = value
         textSize = size
@@ -332,28 +368,46 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
 
     private fun buildOverlay() {
         controls.removeAllViews()
+        frosted.clear()
         detach(level)
         detach(histogram)
         val tall = portrait
 
-        // Top row
+        // Top row: every cell has the same width and height
         val top = linear(false)
         val size = if (videoMode) videoSize() else null
-        top.add(pill("▮▮▮", null) { showHistogram = !showHistogram; buildOverlay() })
-        top.add(Space(this), 0, 1, 0, 1f)
-        if (size != null) top.add(pill("${size.first}x${size.second}\n$chosenFps FPS", "res") { toggle("res") })
-        else top.add(pill("PHOTO 4:3", null) {})
+        fun cell(title: String, value: String, key: String?, on: Boolean = false, click: () -> Unit) {
+            val box = linear(true)
+            val lit = on || (key != null && panel == key)
+            box.add(label(title, 9f, 0xFFBBBBBB.toInt()).apply { maxLines = 1 }, -1, -2, 0)
+            box.add(label(value, 12f, if (lit) ACCENT else Color.WHITE).apply {
+                maxLines = 1
+                setAutoSizeTextTypeUniformWithConfiguration(8, 12, 1, android.util.TypedValue.COMPLEX_UNIT_SP)
+            }, -1, dp(18), 0)
+            box.setPadding(dp(3), 0, dp(3), 0)
+            frost(box, 14)
+            box.setOnClickListener { click() }
+            top.add(box, 0, dp(44), 3, 1f)
+        }
+        cell("SCOPE", "▮▮▮", null, showHistogram) { showHistogram = !showHistogram; buildOverlay() }
+        if (size != null) {
+            val out = cropSize(size.first, size.second, videoRatio)
+            cell("$chosenFps FPS", "${out.first}×${out.second}", "res") { toggle("res") }
+        } else cell("PHOTO", "Still", null) {}
+        cell("RATIO", ratios().first { it.second == ratio() }.first, "ratio") { toggle("ratio") }
         val format = if (videoMode) (if (mime(size!!.first, size.second) == "video/avc") "H.264" else "HEVC")
                      else if (saveRaw) "RAW" else "JPG"
-        top.add(pill("$format ▾", "format") { toggle("format") })
-        if (videoMode && pro) top.add(pill(if (logOn) "Log ▾" else "Std ▾", "log") { toggle("log") })
-        top.add(Space(this), 0, 1, 0, 1f)
-        top.add(pill("⚙", "settings") { toggle("settings") })
+        cell(if (videoMode) "CODEC" else "FORMAT", format, "format") { toggle("format") }
+        if (videoMode && pro) cell("PROFILE", if (logOn) "Log" else "Std", "log") { toggle("log") }
+        cell("PRO", if (pro) "ON" else "OFF", null, pro) {
+            if (!recording) { pro = !pro; panel = null; updatePreview(); buildOverlay() }
+        }
 
         // Lens rail
-        val rail = linear(true).apply { background = glass(28); setPadding(dp(3), dp(6), dp(3), dp(6)) }
+        val rail = linear(true).apply { setPadding(dp(3), dp(6), dp(3), dp(6)) }
+        frost(rail, 28)
         rail.add(label("⛶", 18f, if (showGrid) ACCENT else Color.WHITE).apply {
-            setOnClickListener { showGrid = !showGrid; grid.visibility = if (showGrid) View.VISIBLE else View.GONE; buildOverlay() }
+            setOnClickListener { showGrid = !showGrid; buildOverlay() }
         }, dp(40), dp(36), 1)
         if (!recording) lenses.indices.filter { !isFront(lenses[it]) }
             .sortedBy { equivalent(manager.getCameraCharacteristics(lenses[it])) }
@@ -367,7 +421,8 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
             }
 
         // Exposure values
-        val values = linear(tall.not()).apply { background = glass(28); setPadding(dp(6), dp(4), dp(6), dp(4)) }
+        val values = linear(tall.not()).apply { setPadding(dp(6), dp(4), dp(6), dp(4)) }
+        frost(values, 28)
         if (pro) listOf("iso" to "ISO", "shutter" to "SHUTTER", "iris" to "IRIS", "focus" to "FOCUS",
             "wb" to "WB", "tint" to "TINT").forEach { (key, title) ->
             val cell = linear(true)
@@ -380,7 +435,8 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
         }
 
         // Mode tabs
-        val tabs = linear(false).apply { background = glass(); setPadding(dp(8), 0, dp(8), 0) }
+        val tabs = linear(false).apply { setPadding(dp(8), 0, dp(8), 0) }
+        frost(tabs, 24)
         fun tab(name: String, on: Boolean, click: () -> Unit) =
             tabs.add(label(name, 12f, if (on) ACCENT else Color.WHITE).apply {
                 setPadding(dp(14), dp(10), dp(14), dp(10))
@@ -388,9 +444,6 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
             }, -2, -2, 0)
         tab("VIDEO", videoMode) { setVideoMode(true) }
         tab("PHOTO", !videoMode) { setVideoMode(false) }
-        tab(if (pro) "PRO" else "AUTO", false) {
-            if (!recording) { pro = !pro; panel = null; updatePreview(); buildOverlay() }
-        }
         tab("MORE", panel == "settings") { toggle("settings") }
 
         // Capture buttons
@@ -410,6 +463,7 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
         }
         shutterButton = shutter
         val flipButton = pill("⟲", null) { flip() }.apply { textSize = 22f }
+        frost(flipButton, 26)
 
         val statusView = label(message, 12f).apply { setShadowLayer(4f, 0f, 0f, Color.BLACK) }
         status = statusView
@@ -470,8 +524,14 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
             FrameLayout.LayoutParams(dp(128), dp(64), Gravity.TOP or Gravity.END).apply {
                 topMargin = dp(60); rightMargin = dp(if (tall) 12 else 170)
             })
-        grid.visibility = if (showGrid) View.VISIBLE else View.GONE
+        updateGuides()
         if (recording) tick()
+    }
+
+    private fun updateGuides() {
+        grid.lines = showGrid
+        grid.matte = ratio()
+        grid.invalidate()
     }
 
     private fun setVideoMode(video: Boolean) {
@@ -484,7 +544,8 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
 
     private fun buildPanel(): View? {
         val key = panel ?: return null
-        val box = linear(true).apply { background = glass(18, 0xCC101418.toInt()); setPadding(dp(10), dp(4), dp(10), dp(4)) }
+        val box = linear(true).apply { setPadding(dp(10), dp(4), dp(10), dp(4)) }
+        frost(box, 18, 0x99101418.toInt())
         fun chips(title: String, options: List<Triple<String, Boolean, () -> Unit>>) {
             val row = linear(false)
             if (title.isNotEmpty()) row.add(label(title, 11f, 0xFFBBBBBB.toInt()))
@@ -508,6 +569,12 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
                 })
                 chips("FPS", listOf(24, 30).map { f -> option("$f", f == chosenFps) { chosenFps = f; updatePreview() } })
             }
+            "ratio" -> if (!recording) chips("", ratios().map { (name, value) ->
+                option(name, value == ratio()) {
+                    if (videoMode) { videoRatio = value } else { photoRatio = value }
+                    Unit
+                }
+            })
             "format" -> if (!recording) {
                 if (videoMode) chips("CODEC", listOf(
                     option("HEVC", !useAvc) { useAvc = false; restart() },
@@ -545,6 +612,9 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
                     chips("", listOf(
                         option("AUTO", !isLocked(key)) { unlock(key) },
                         option("LOCK", isLocked(key)) { lock(key) }))
+                    if (key == "focus" && videoMode) chips("AUTO FOCUS", listOf(
+                        option("Steady", steadyAf) { steadyAf = true },
+                        option("Continuous", !steadyAf) { steadyAf = false; holding = false; updatePreview() }))
                     addSlider(box, key)
                 }
             }
@@ -734,7 +804,7 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
         override fun run() {
             if (!resumed) return
             measure()
-            root.postDelayed(this, 150)
+            root.postDelayed(this, 120)
         }
     }
 
@@ -753,6 +823,8 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
             light += if (curved) LogCurve.decode(luma) else luma.pow(2.2f)
         }
         light /= pixels.size
+        updateFrost()
+        holdFocus(pixels)
         if (showHistogram) histogram.bins = bins
         if (++ticks % 4 == 0) refreshValues()
 
@@ -778,6 +850,50 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
             iso = next.coerceIn(range.lower, range.upper)
         }
         updatePreview()
+    }
+
+    private fun updateFrost() {
+        val small = texture.getBitmap(48, 48) ?: return
+        val pixels = IntArray(48 * 48)
+        small.getPixels(pixels, 0, 48, 0, 0, 48, 48)
+        small.recycle()
+        frostImage = Bitmap.createBitmap(boxBlur(pixels, 48, 48, 2), 48, 48, Bitmap.Config.ARGB_8888)
+        frosted.forEach { it.invalidate() }
+    }
+
+    /**
+     * Once video autofocus has settled, hold that distance until the picture changes.
+     * This stops the small back-and-forth of continuous focus on a still scene.
+     */
+    private fun holdFocus(pixels: IntArray) {
+        if (!videoMode || !steadyAf || isLocked("focus") || nearest() <= 0f) {
+            holding = false
+            settled = 0
+            return
+        }
+        val pattern = FloatArray(pixels.size) { Color.green(pixels[it]) / 255f }
+        val mean = pattern.average().toFloat()
+        for (i in pattern.indices) pattern[i] -= mean
+        val held = heldPattern
+        if (holding && held != null) {
+            var change = 0f
+            for (i in pattern.indices) change += abs(pattern[i] - held[i])
+            if (change / pattern.size > 0.045f) {
+                holding = false
+                settled = 0
+                updatePreview()
+            }
+            return
+        }
+        val focused = lastResult?.get(CaptureResult.CONTROL_AF_STATE) ==
+            CameraMetadata.CONTROL_AF_STATE_PASSIVE_FOCUSED
+        settled = if (focused) settled + 1 else 0
+        if (settled >= 6) {
+            heldFocus = lastResult?.get(CaptureResult.LENS_FOCUS_DISTANCE) ?: return
+            heldPattern = pattern
+            holding = true
+            updatePreview()
+        }
     }
 
     // ---------------------------------------------------------------- video sizes
@@ -838,6 +954,9 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
         if (isLocked("focus") && CameraMetadata.CONTROL_AF_MODE_OFF in afModes) {
             b.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_OFF)
             b.set(CaptureRequest.LENS_FOCUS_DISTANCE, focus.coerceIn(0f, nearest()))
+        } else if (holding && videoMode && CameraMetadata.CONTROL_AF_MODE_OFF in afModes) {
+            b.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_OFF)
+            b.set(CaptureRequest.LENS_FOCUS_DISTANCE, heldFocus)
         } else {
             val af = if (videoMode) CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_VIDEO
                      else CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE
@@ -951,6 +1070,7 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
             matrix.postRotate(180f, view.centerX(), view.centerY())
         }
         texture.setTransform(matrix)
+        previewMatrix.set(matrix)
     }
 
     private fun largest(format: Int) = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
@@ -1022,7 +1142,7 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
             val b = camera.createCaptureRequest(
                 if (recording) CameraDevice.TEMPLATE_RECORD else CameraDevice.TEMPLATE_PREVIEW)
             b.addTarget(preview)
-            if (recording) recorder?.let { b.addTarget(it.surface) }
+            if (recording) (cropPipe?.input ?: recorder?.surface)?.let { b.addTarget(it) }
             applySettings(b)
             s.setRepeatingRequest(b.build(), object : CameraCaptureSession.CaptureCallback() {
                 override fun onCaptureCompleted(s: CameraCaptureSession, r: CaptureRequest, result: TotalCaptureResult) {
@@ -1089,12 +1209,13 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
         contentResolver.update(uri, ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }, null, null)
     }
 
-    private fun save(name: String, mime: String, write: (OutputStream) -> Unit) {
+    private fun save(name: String, mime: String, after: (Uri) -> Unit = {}, write: (OutputStream) -> Unit) {
         var uri: Uri? = null
         try {
             val target = newEntry(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, name, mime)
             uri = target
             contentResolver.openOutputStream(target)!!.use(write)
+            after(target)
             publish(target)
             if (mime == "image/jpeg") remember(target, mime)
             say("Saved $name")
@@ -1107,7 +1228,31 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
     private fun saveJpeg(image: Image) = image.use {
         val buffer = it.planes[0].buffer
         val bytes = ByteArray(buffer.remaining()).also { b -> buffer.get(b) }
-        save("IKARIS_${System.currentTimeMillis()}.jpg", "image/jpeg") { o -> o.write(bytes) }
+        val name = "IKARIS_${System.currentTimeMillis()}.jpg"
+        val wanted = photoRatio
+        if (wanted == 0f) save(name, "image/jpeg") { o -> o.write(bytes) }
+        else saveCropped(name, bytes, wanted)
+    }
+
+    /** Crops the long and short sides to the wanted shape and keeps the rotation tag. */
+    private fun saveCropped(name: String, bytes: ByteArray, wanted: Float) {
+        val full = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: return say("Could not crop the photo")
+        val long = maxOf(full.width, full.height)
+        val short = minOf(full.width, full.height)
+        val cropLong = if (wanted > long / short.toFloat()) long else (short * wanted).toInt()
+        val cropShort = if (wanted > long / short.toFloat()) (long / wanted).toInt() else short
+        val w = if (full.width >= full.height) cropLong else cropShort
+        val h = if (full.width >= full.height) cropShort else cropLong
+        val cut = Bitmap.createBitmap(full, (full.width - w) / 2, (full.height - h) / 2, w, h)
+        val turn = ExifInterface(ByteArrayInputStream(bytes)).getAttribute(ExifInterface.TAG_ORIENTATION)
+        save(name, "image/jpeg", { uri ->
+            if (turn != null) contentResolver.openFileDescriptor(uri, "rw")!!.use { fd ->
+                ExifInterface(fd.fileDescriptor).apply {
+                    setAttribute(ExifInterface.TAG_ORIENTATION, turn)
+                    saveAttributes()
+                }
+            }
+        }) { o -> cut.compress(Bitmap.CompressFormat.JPEG, 97, o) }
     }
 
     private fun saveDngIfReady() {
@@ -1178,7 +1323,8 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
             // 8 MP at 30 fps needs H.264 High profile, level 5.1
             if (avc) r.setVideoEncodingProfileLevel(MediaCodecInfo.CodecProfileLevel.AVCProfileHigh,
                 MediaCodecInfo.CodecProfileLevel.AVCLevel51)
-            r.setVideoSize(width, height)
+            val (outWidth, outHeight) = cropSize(width, height, videoRatio)
+            r.setVideoSize(outWidth, outHeight)
             r.setVideoFrameRate(chosenFps)
             r.setVideoEncodingBitRate(bitrate * 1_000_000)
             if (audio) {
@@ -1188,6 +1334,9 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
             }
             r.setOrientationHint(outputRotation())
             r.prepare()
+            val cropped = outWidth != width || outHeight != height
+            val pipe = if (cropped) CropPipe(r.surface, width, height, outWidth, outHeight) else null
+            cropPipe = pipe
 
             session?.close()
             session = null
@@ -1197,10 +1346,11 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
             // Keep the screen from turning while a clip is being recorded
             requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LOCKED
             buildOverlay()
-            createSession(listOf(previewSurface!!, r.surface)) {
+            createSession(listOf(previewSurface!!, pipe?.input ?: r.surface)) {
                 updatePreview()
                 try {
                     r.start()
+                    pipe?.live = true
                     recordStart = SystemClock.elapsedRealtime()
                     tick()
                 } catch (e: Exception) {
@@ -1247,10 +1397,14 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
         var ok = false
         try {
             session?.stopRepeating()
+            cropPipe?.release()
+            cropPipe = null
             recorder?.stop()
             ok = true
         } catch (_: Exception) {
         }
+        cropPipe?.release()
+        cropPipe = null
         recorder?.release()
         recorder = null
         videoFd?.close()
@@ -1295,6 +1449,8 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
         closeReaders()
         lastResult = null
         busy = false
+        holding = false
+        settled = 0
     }
 
     private fun restart() {
