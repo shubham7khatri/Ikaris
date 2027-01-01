@@ -43,6 +43,7 @@ import android.util.Size
 import android.view.*
 import android.widget.*
 import java.io.ByteArrayInputStream
+import java.io.File
 import java.io.OutputStream
 import kotlin.math.*
 
@@ -95,6 +96,13 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
     private var showHistogram = false
     private var rotationSetting = 0
     private var sizeIndex = 0
+    private var rawVideo = false
+    private var rawHalf = true
+    private var rawRecorder: RawRecorder? = null
+    private var wavRecorder: WavRecorder? = null
+    @Volatile private var exporting = false
+    private val rawThread = HandlerThread("raw").apply { start() }
+    private val rawHandler by lazy { Handler(rawThread.looper) }
     private var expanded = false
     private var stabMode = "OIS"
     private var flash = "Off"
@@ -194,6 +202,7 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
         setContentView(root)
         hideBars()
         buildOverlay()
+        startExport()
 
         val needed = arrayOf(Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO)
         if (needed.any { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }) requestPermissions(needed, 1)
@@ -237,6 +246,7 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
 
     override fun onDestroy() {
         thread.quitSafely()
+        rawThread.quitSafely()
         super.onDestroy()
     }
 
@@ -383,12 +393,13 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
         detach(histogram)
         val tall = portrait
         val size = if (videoMode) videoSize() else null
-        val format = if (size != null) (if (mime(size.first, size.second) == "video/avc") "H.264" else "HEVC")
+        val format = if (size != null) (if (rawVideo) "RAW"
+                         else if (mime(size.first, size.second) == "video/avc") "H.264" else "HEVC")
                      else if (saveRaw) "RAW" else "JPG"
 
         // Header: one button that opens all the settings, recording time, battery
         val summary = if (size != null) {
-            val out = cropSize(size.first, size.second, videoRatio)
+            val out = outputSize(size)
             "${out.first}×${out.second} · $chosenFps · $format"
         } else "PHOTO · $format"
         val opener = label("☰  $summary  ${if (expanded) "▴" else "▾"}", 12f, if (expanded) ACCENT else Color.WHITE)
@@ -544,12 +555,13 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
             cells.add(box)
         }
         if (size != null) {
-            val out = cropSize(size.first, size.second, videoRatio)
+            val out = outputSize(size)
             cell("$chosenFps FPS", "${out.first}×${out.second}", "res") { toggle("res") }
         }
         cell("RATIO", ratios().first { it.second == ratio() }.first, "ratio") { toggle("ratio") }
         cell(if (videoMode) "CODEC" else "FORMAT", format, "format") { toggle("format") }
-        if (videoMode && pro) cell("PROFILE", if (logOn) "Log" else "Std", "log") { toggle("log") }
+        if (videoMode && !rawVideo) cell("BITRATE", "$bitrate Mbps", "rate") { toggle("rate") }
+        if (videoMode && pro && !rawVideo) cell("PROFILE", if (logOn) "Log" else "Std", "log") { toggle("log") }
         cell("STABILIZE", activeStab(), "stab") { toggle("stab") }
         cell("FLASH", activeFlash(), "flash") { toggle("flash") }
         cell("ASSIST", assistName(), "assist") { toggle("assist") }
@@ -658,7 +670,15 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
         }
         fun option(name: String, on: Boolean, pick: () -> Unit) = Triple(name, on, pick)
         when (key) {
-            "res" -> if (!recording && videoMode) {
+            "rate" -> if (!recording) chips("MBPS", listOf(30, 50, 80, 100, 130).map { b ->
+                option("$b", b == bitrate) { bitrate = b }
+            })
+            "res" -> if (!recording && videoMode && rawVideo) {
+                chips("RAW SIZE", listOf(
+                    option("Half (lighter)", rawHalf) { rawHalf = true },
+                    option("Full (may drop frames)", !rawHalf) { rawHalf = false }))
+                chips("FPS", listOf(24, 30).map { f -> option("$f", f == chosenFps) { chosenFps = f; updatePreview() } })
+            } else if (!recording && videoMode) {
                 val sizes = videoSizes()
                 chips("SIZE", sizes.mapIndexed { i, (w, h) ->
                     option("${w}x$h" + if (w * 3 == h * 4) " OG" else "", i == sizeIndex % sizes.size) {
@@ -685,9 +705,9 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
             })
             "format" -> if (!recording) {
                 if (videoMode) chips("CODEC", listOf(
-                    option("HEVC", !useAvc) { useAvc = false; restart() },
-                    option("H.264", useAvc) { useAvc = true; restart() },
-                    option("RAW: not built yet", false) {}))
+                    option("HEVC", !useAvc && !rawVideo) { useAvc = false; rawVideo = false; restart() },
+                    option("H.264", useAvc && !rawVideo) { useAvc = true; rawVideo = false; restart() },
+                    option("RAW (DNG)", rawVideo) { rawVideo = true; restart() }))
                 else chips("PHOTO", listOf(
                     option("RAW + JPG", saveRaw) { saveRaw = true },
                     option("JPG only", !saveRaw) { saveRaw = false }))
@@ -931,8 +951,10 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
             light += if (curved) LogCurve.decode(luma) else luma.pow(2.2f)
         }
         light /= pixels.size
-        updateFrost()
-        updatePeaking()
+        if (rawRecorder == null) {
+            updateFrost()
+            updatePeaking()
+        }
         if (ticks % 40 == 0) battery?.text = batteryText()
         holdFocus(pixels)
         if (showHistogram) histogram.bins = bins
@@ -1033,6 +1055,18 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
     }
 
     private fun videoSize() = videoSizes().let { it[sizeIndex % it.size] }
+
+    private fun outputSize(encoded: Pair<Int, Int>) =
+        if (rawVideo) rawOutput() else cropSize(encoded.first, encoded.second, videoRatio)
+
+    private fun rawSensor() = if (::chars.isInitialized) largest(ImageFormat.RAW_SENSOR) else null
+
+    private fun rawOutput(): Pair<Int, Int> {
+        val sensor = rawSensor() ?: return 0 to 0
+        val divide = if (rawHalf) 2 else 1
+        val (w, h) = cropSize(sensor.width / divide, sensor.height / divide, videoRatio)
+        return w / 4 * 4 to h / 2 * 2
+    }
 
     // ---------------------------------------------------------------- capture settings
 
@@ -1154,7 +1188,8 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
     }
 
     private fun previewWidthHeight(): Pair<Int, Int> {
-        val (vw, vh) = if (videoMode) videoSize() else 4 to 3
+        val sensor = if (videoMode && rawVideo) rawSensor() else null
+        val (vw, vh) = if (sensor != null) 4 to 3 else if (videoMode) videoSize() else 4 to 3
         val all = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)!!
             .getOutputSizes(SurfaceTexture::class.java)
         val size = all.filter { it.width.toLong() * vh == it.height.toLong() * vw && it.height <= 1080 }
@@ -1259,6 +1294,21 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
                 }
             }
         }
+        if (videoMode && rawVideo) {
+            val size = rawSensor()
+            if (size == null) say("This lens has no RAW") else {
+                rawReader = ImageReader.newInstance(size.width, size.height, ImageFormat.RAW_SENSOR, 5).also {
+                    it.setOnImageAvailableListener({ r ->
+                        try {
+                            r.acquireNextImage()?.use { image -> rawRecorder?.accept(image) }
+                        } catch (e: Exception) {
+                            say("RAW error: ${e.message}")
+                        }
+                    }, rawHandler)
+                    surfaces.add(it.surface)
+                }
+            }
+        }
         createSession(surfaces) { updatePreview() }
     }
 
@@ -1270,7 +1320,10 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
             val b = camera.createCaptureRequest(
                 if (recording) CameraDevice.TEMPLATE_RECORD else CameraDevice.TEMPLATE_PREVIEW)
             b.addTarget(preview)
-            if (recording) (cropPipe?.input ?: recorder?.surface)?.let { b.addTarget(it) }
+            if (recording) {
+                if (rawRecorder != null) rawReader?.let { b.addTarget(it.surface) }
+                else (cropPipe?.input ?: recorder?.surface)?.let { b.addTarget(it) }
+            }
             applySettings(b)
             s.setRepeatingRequest(b.build(), object : CameraCaptureSession.CaptureCallback() {
                 override fun onCaptureCompleted(s: CameraCaptureSession, r: CaptureRequest, result: TotalCaptureResult) {
@@ -1459,6 +1512,7 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
 
     private fun startRecording() {
         if (device == null || session == null || busy || recording) return
+        if (rawVideo) return startRaw()
         try {
             val uri = newEntry(MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
                 "IKARIS_${System.currentTimeMillis()}.mp4", "video/mp4")
@@ -1523,7 +1577,14 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
         val view = timer ?: return
         if (!recording || recordStart == 0L) return
         val seconds = (SystemClock.elapsedRealtime() - recordStart) / 1000
-        view.text = "%02d:%02d".format(seconds / 60, seconds % 60)
+        val clip = rawRecorder
+        view.text = "%02d:%02d".format(seconds / 60, seconds % 60) +
+            (clip?.let { "  ${it.frames} frames, ${it.dropped} dropped" } ?: "")
+        // The DNG copy needs as much space again as the clip
+        if (clip != null && (clip.failed != null || StatFs(filesDir.path).availableBytes < clip.bytesWritten + 1_000_000_000L)) {
+            stopRecording()
+            return
+        }
         view.removeCallbacks(tickAgain)
         view.postDelayed(tickAgain, 500)
     }
@@ -1546,7 +1607,101 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
         ""
     }
 
+    private fun dngInfo(width: Int, height: Int): DngInfo {
+        val white = chars.get(CameraCharacteristics.SENSOR_INFO_WHITE_LEVEL) ?: 1023
+        val blacks = chars.get(CameraCharacteristics.SENSOR_BLACK_LEVEL_PATTERN)
+        val black = IntArray(4) { blacks?.getOffsetForIndex(it % 2, it / 2) ?: 64 }
+        val cfa = when (chars.get(CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT)) {
+            1 -> byteArrayOf(1, 0, 2, 1)
+            2 -> byteArrayOf(1, 2, 0, 1)
+            3 -> byteArrayOf(2, 1, 1, 0)
+            else -> byteArrayOf(0, 1, 1, 2)
+        }
+        fun flat(m: ColorSpaceTransform?) = IntArray(9) {
+            ((m?.getElement(it % 3, it / 3)?.toFloat() ?: if (it % 4 == 0) 1f else 0f) * 10000).roundToInt()
+        }
+        val m1 = chars.get(CameraCharacteristics.SENSOR_COLOR_TRANSFORM1)
+        val m2 = chars.get(CameraCharacteristics.SENSOR_COLOR_TRANSFORM2) ?: m1
+        val point = lastResult?.get(CaptureResult.SENSOR_NEUTRAL_COLOR_POINT)
+        val neutral = if (isLocked("wb")) floatArrayOf(1 / redGain, 1f, 1 / blueGain)
+            else FloatArray(3) { point?.getOrNull(it)?.toFloat() ?: floatArrayOf(0.5f, 1f, 0.6f)[it] }
+        val orientation = when (outputRotation()) { 90 -> 6; 180 -> 3; 270 -> 8; else -> 1 }
+        return DngInfo(width, height, if (white <= 1023) 10 else if (white <= 4095) 12 else 16, cfa, black, white,
+            flat(m1), flat(m2), chars.get(CameraCharacteristics.SENSOR_REFERENCE_ILLUMINANT1) ?: 17,
+            chars.get(CameraCharacteristics.SENSOR_REFERENCE_ILLUMINANT2)?.toInt() ?: 21, neutral, orientation)
+    }
+
+    private fun rawFolder() = File(filesDir, "raw").apply { mkdirs() }
+
+    private fun startRaw() {
+        val sensor = rawSensor()
+        if (sensor == null || rawReader == null) return say("This lens has no RAW")
+        if (exporting) return say("Still saving the last clip")
+        if (StatFs(filesDir.path).availableBytes < 3_000_000_000L) return say("RAW needs at least 3 GB free")
+        try {
+            val (width, height) = rawOutput()
+            val name = "RAW_${System.currentTimeMillis()}"
+            rawRecorder = RawRecorder(rawFolder(), name, dngInfo(width, height), sensor.width, sensor.height, rawHalf)
+            if (audioOn && checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+                wavRecorder = WavRecorder(File(rawFolder(), "$name.wav")).also { it.start() }
+            }
+            recording = true
+            recordStart = SystemClock.elapsedRealtime()
+            panel = null
+            message = ""
+            requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LOCKED
+            updatePreview()
+            buildOverlay()
+        } catch (e: Throwable) {
+            say("RAW failed: ${e.message}")
+            stopRecording()
+        }
+    }
+
+    private fun stopRaw() {
+        val clip = rawRecorder
+        recording = false
+        recordStart = 0L
+        updatePreview()
+        rawRecorder = null
+        clip?.stop()
+        wavRecorder?.stop()
+        wavRecorder = null
+        if (clip != null) message = "${clip.frames} frames, ${clip.dropped} dropped" +
+            (clip.failed?.let { " ($it)" } ?: "")
+        restoreRotation()
+        buildOverlay()
+        startExport()
+    }
+
+    private fun startExport() {
+        if (exporting) return
+        if (rawFolder().listFiles()?.any { it.name.endsWith(".raw") } != true) return
+        exporting = true
+        val resolver = applicationContext.contentResolver
+        val folder = rawFolder()
+        Thread {
+            try {
+                exportClips(resolver, folder) { say(it) }
+            } catch (e: Exception) {
+                say("Saving stopped: ${e.message}. Free some space and reopen the app.")
+            }
+            exporting = false
+        }.start()
+    }
+
+    private fun restoreRotation() {
+        requestedOrientation = when (rotationSetting) {
+            1 -> ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+            2 -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+            else -> ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR
+        }
+    }
+
     private fun stopRecording() {
+        if (rawRecorder != null) return stopRaw()
+        wavRecorder?.stop()
+        wavRecorder = null
         recording = false
         recordStart = 0L
         var ok = false
@@ -1574,11 +1729,7 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
         }
         videoUri = null
         message = result
-        requestedOrientation = when (rotationSetting) {
-            1 -> ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
-            2 -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-            else -> ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR
-        }
+        restoreRotation()
         buildOverlay()
         session?.close()
         session = null
@@ -1596,7 +1747,7 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
     }
 
     private fun close() {
-        if (recorder != null) stopRecording()
+        if (recording || recorder != null) stopRecording()
         session?.close()
         session = null
         device?.close()

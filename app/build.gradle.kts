@@ -9,8 +9,8 @@ android {
         applicationId = "com.ikaris.camera"
         minSdk = 33
         targetSdk = 35
-        versionCode = 10
-        versionName = "0.9"
+        versionCode = 11
+        versionName = "1.0"
     }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17

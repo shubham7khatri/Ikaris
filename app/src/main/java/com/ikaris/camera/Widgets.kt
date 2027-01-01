@@ -5,7 +5,8 @@ import android.graphics.Canvas
 import android.graphics.drawable.Drawable
 import android.graphics.RectF
 import android.graphics.PixelFormat
-import android.graphics.Path
+import android.graphics.BitmapShader
+import android.graphics.Shader
 import android.graphics.Matrix
 import android.graphics.ColorFilter
 import android.graphics.Bitmap
@@ -89,7 +90,6 @@ class FrostDrawable(private val host: View, private val behind: View, private va
                     private val rotate: Matrix, private val radius: Float, private val tintColor: Int,
                     private val line: Float) : Drawable() {
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
-    private val shape = Path()
     private val area = RectF()
     private val here = IntArray(2)
     private val there = IntArray(2)
@@ -97,30 +97,32 @@ class FrostDrawable(private val host: View, private val behind: View, private va
     override fun draw(canvas: Canvas) {
         area.set(bounds)
         val round = minOf(radius, area.height() / 2, area.width() / 2)
-        shape.reset()
-        shape.addRoundRect(area, round, round, Path.Direction.CW)
-        canvas.save()
-        canvas.clipPath(shape)
-        canvas.drawColor(0xFF15181C.toInt())
-        image()?.let {
+        paint.style = Paint.Style.FILL
+        paint.shader = null
+        paint.color = 0xFF15181C.toInt()
+        canvas.drawRoundRect(area, round, round, paint)
+        val picture = image()
+        if (picture != null && behind.width > 0) {
             host.getLocationInWindow(here)
             behind.getLocationInWindow(there)
-            canvas.save()
-            canvas.translate((there[0] - here[0]).toFloat(), (there[1] - here[1]).toFloat())
-            canvas.clipRect(0, 0, behind.width, behind.height)
-            canvas.concat(rotate)
-            paint.alpha = 255
-            canvas.drawBitmap(it, null, RectF(0f, 0f, behind.width.toFloat(), behind.height.toFloat()), paint)
-            canvas.restore()
+            // Edge pixels repeat beyond the preview, so a panel half outside it looks even
+            val shader = BitmapShader(picture, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
+            val place = Matrix()
+            place.setScale(behind.width / picture.width.toFloat(), behind.height / picture.height.toFloat())
+            place.postConcat(rotate)
+            place.postTranslate((there[0] - here[0]).toFloat(), (there[1] - here[1]).toFloat())
+            shader.setLocalMatrix(place)
+            paint.color = 0xFF000000.toInt()
+            paint.shader = shader
+            canvas.drawRoundRect(area, round, round, paint)
+            paint.shader = null
         }
-        canvas.drawColor(tintColor)
-        canvas.restore()
+        paint.color = tintColor
+        canvas.drawRoundRect(area, round, round, paint)
         paint.style = Paint.Style.STROKE
         paint.strokeWidth = line
         paint.color = 0x40FFFFFF
         canvas.drawRoundRect(area, round, round, paint)
-        paint.style = Paint.Style.FILL
-        paint.color = 0xFF000000.toInt()
     }
 
     override fun setAlpha(alpha: Int) {}
