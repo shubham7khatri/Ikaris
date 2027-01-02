@@ -159,27 +159,40 @@ class Theme(val title: String, val accent: Int, val panel: Int, val line: Int) {
     }
 }
 
-/** Shrinks slightly while a finger is on the view. Clicks still work. */
+/** A spring: shoots past the target, swings back and settles. */
+val SPRING = android.animation.TimeInterpolator { t ->
+    if (t >= 1f) 1f else 1f - kotlin.math.exp(-6f * t) * kotlin.math.cos(11.5f * t)
+}
+
+/** Squashes while a finger is on the view and bounces back. Clicks still work. */
 @android.annotation.SuppressLint("ClickableViewAccessibility")
 fun View.pressable() {
     setOnTouchListener { v, e ->
         when (e.actionMasked) {
-            android.view.MotionEvent.ACTION_DOWN ->
-                v.animate().scaleX(0.92f).scaleY(0.92f).setDuration(80).start()
+            android.view.MotionEvent.ACTION_DOWN -> v.animate().scaleX(0.84f).scaleY(0.84f)
+                .setStartDelay(0).setDuration(90)
+                .setInterpolator(android.view.animation.DecelerateInterpolator()).start()
             android.view.MotionEvent.ACTION_UP, android.view.MotionEvent.ACTION_CANCEL ->
-                v.animate().scaleX(1f).scaleY(1f).setDuration(220)
-                    .setInterpolator(android.view.animation.OvershootInterpolator(2.5f)).start()
+                v.animate().scaleX(1f).scaleY(1f).setStartDelay(0).setDuration(520)
+                    .setInterpolator(SPRING).start()
         }
         false
     }
 }
 
-/** Fades in while sliding from an offset given in pixels. */
+/** Pops in: fades while springing up from a smaller size and an offset in pixels. */
 fun View.appear(fromY: Float, delay: Long = 0) {
     alpha = 0f
     translationY = fromY
-    animate().alpha(1f).translationY(0f).setStartDelay(delay).setDuration(240)
-        .setInterpolator(android.view.animation.DecelerateInterpolator(1.8f)).start()
+    scaleX = 0.82f
+    scaleY = 0.82f
+    android.animation.ObjectAnimator.ofFloat(this, View.ALPHA, 0f, 1f).apply {
+        startDelay = delay
+        duration = 160
+        start()
+    }
+    animate().translationY(0f).scaleX(1f).scaleY(1f).setStartDelay(delay).setDuration(520)
+        .setInterpolator(SPRING).start()
 }
 
 /** Record button whose ring stays still while the centre morphs between circle and square. */
@@ -194,12 +207,12 @@ class ShutterView(context: Context) : View(context) {
         square = start
         tint = fromColor
         android.animation.ValueAnimator.ofFloat(0f, 1f).apply {
-            duration = 260
-            interpolator = android.view.animation.DecelerateInterpolator()
+            duration = 560
+            interpolator = SPRING
             addUpdateListener {
                 val t = it.animatedValue as Float
-                square = start + (end - start) * t
-                tint = android.animation.ArgbEvaluator().evaluate(t, fromColor, color) as Int
+                square = (start + (end - start) * t).coerceIn(-0.08f, 1.2f)
+                tint = android.animation.ArgbEvaluator().evaluate(t.coerceIn(0f, 1f), fromColor, color) as Int
                 invalidate()
             }
             start()
@@ -229,12 +242,7 @@ class ModeWheel(context: Context) : View(context) {
         typeface = android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.BOLD)
     }
     private val density = resources.displayMetrics.density
-    /** Vertical on the side column in landscape, horizontal in portrait. */
-    var vertical = false
-        set(value) { field = value; invalidate() }
-    private val spacing get() = (if (vertical) 28 else 82) * density
-    private fun along(e: android.view.MotionEvent) = if (vertical) e.y else e.x
-    private val length get() = if (vertical) height else width
+    private val spacing = 82 * density
     private var items = emptyList<String>()
     private var accent = -1
     private var position = 0f
@@ -244,6 +252,9 @@ class ModeWheel(context: Context) : View(context) {
     private var dragged = false
     private var speed: android.view.VelocityTracker? = null
     private var glide: android.animation.ValueAnimator? = null
+    /** Degrees each word is turned so it reads upright. */
+    var turn = 0f
+        set(value) { field = value; invalidate() }
     var onPick: (Int) -> Unit = {}
     var allowed: () -> Boolean = { true }
 
@@ -256,7 +267,7 @@ class ModeWheel(context: Context) : View(context) {
     }
 
     override fun onDraw(canvas: Canvas) {
-        val middle = length / 2f
+        val middle = width / 2f
         items.forEachIndexed { i, name ->
             val distance = kotlin.math.abs(i - position)
             val near = (1f - distance).coerceIn(0f, 1f)
@@ -264,22 +275,23 @@ class ModeWheel(context: Context) : View(context) {
             paint.color = if (near > 0.5f) accent else 0xFFFFFFFF.toInt()
             paint.alpha = (255 * (1f - 0.5f * distance.coerceAtMost(1f))).toInt()
             paint.setShadowLayer(3 * density, 0f, 0f, 0xFF000000.toInt())
-            val offset = (i - position) * spacing
-            val x = if (vertical) width / 2f else middle + offset
-            val y = if (vertical) middle + offset else height / 2f - 2 * density
+            val x = middle + (i - position) * spacing
+            val y = height / 2f - 2 * density
+            canvas.save()
+            canvas.rotate(turn, x, y)
             canvas.drawText(name, x, y + paint.textSize / 3, paint)
+            canvas.restore()
         }
         paint.color = accent
         paint.clearShadowLayer()
-        if (vertical) canvas.drawCircle(7 * density, middle, 2.5f * density, paint)
-        else canvas.drawCircle(middle, height - 4 * density, 2.5f * density, paint)
+        canvas.drawCircle(middle, height - 3 * density, 2.5f * density, paint)
     }
 
     private fun settle(target: Int) {
         glide?.cancel()
         glide = android.animation.ValueAnimator.ofFloat(position, target.toFloat()).apply {
-            duration = 220
-            interpolator = android.view.animation.DecelerateInterpolator(1.6f)
+            duration = 420
+            interpolator = SPRING
             addUpdateListener { position = it.animatedValue as Float; invalidate() }
             addListener(object : android.animation.AnimatorListenerAdapter() {
                 override fun onAnimationEnd(animation: android.animation.Animator) {
@@ -300,7 +312,7 @@ class ModeWheel(context: Context) : View(context) {
             android.view.MotionEvent.ACTION_DOWN -> {
                 glide?.cancel()
                 parent?.requestDisallowInterceptTouchEvent(true)
-                downX = along(e)
+                downX = e.x
                 downPosition = position
                 dragged = false
                 speed = android.view.VelocityTracker.obtain()
@@ -308,17 +320,17 @@ class ModeWheel(context: Context) : View(context) {
             }
             android.view.MotionEvent.ACTION_MOVE -> {
                 speed?.addMovement(e)
-                if (kotlin.math.abs(along(e) - downX) > 6 * density) dragged = true
-                if (dragged) position = (downPosition - (along(e) - downX) / spacing).coerceIn(0f, items.size - 1f)
+                if (kotlin.math.abs(e.x - downX) > 6 * density) dragged = true
+                if (dragged) position = (downPosition - (e.x - downX) / spacing).coerceIn(0f, items.size - 1f)
                 invalidate()
             }
             android.view.MotionEvent.ACTION_UP, android.view.MotionEvent.ACTION_CANCEL -> {
                 speed?.addMovement(e)
                 speed?.computeCurrentVelocity(1000)
-                val flick = -((if (vertical) speed?.yVelocity else speed?.xVelocity) ?: 0f) / spacing * 0.12f
+                val flick = -(speed?.xVelocity ?: 0f) / spacing * 0.12f
                 speed?.recycle()
                 speed = null
-                val goal = if (dragged) position + flick else position + (along(e) - length / 2f) / spacing
+                val goal = if (dragged) position + flick else position + (e.x - width / 2f) / spacing
                 settle(kotlin.math.round(goal).toInt().coerceIn(0, items.size - 1))
             }
         }
