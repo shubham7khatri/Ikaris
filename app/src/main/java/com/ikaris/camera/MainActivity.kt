@@ -115,6 +115,9 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
     private var flicker = "Auto"
     private var volumeAction = "Record"
     private var startedAt = 0L
+    private var dropView: TextView? = null
+    @Volatile private var missed = 0 // frames the camera skipped in this clip
+    @Volatile private var lastStamp = 0L
     private var sizeIndex = 0
     private var process = "Standard"
     private var boost = 100
@@ -449,6 +452,8 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
             if (now - startedAt > 1000) stopRecording()
         } else {
             startedAt = now
+            missed = 0
+            lastStamp = 0L
             startRecording()
         }
     }
@@ -465,50 +470,66 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
                          else if (mime(size.first, size.second) == "video/avc") "H.264" else "HEVC")
                      else if (saveRaw) "RAW" else "JPG"
 
-        // Header: settings, recording time, lock, battery
-        val summary = if (size != null) {
-            val out = outputSize(size)
-            "☰\n${out.first}×${out.second}\n$chosenFps · $format"
-        } else "☰\nPHOTO\n$format"
-        val openerText = label(summary, 10f, if (expanded) ACCENT else Color.WHITE)
-        val opener = tile(openerText, 18, inner = dp(58))
-        opener.setOnClickListener { expanded = !expanded; panel = null; buildOverlay() }
-
-        val clock = label("", 12f).apply {
-            background = glass(10, RED)
-            setPadding(dp(8), dp(3), dp(8), dp(3))
-            visibility = if (recording) View.VISIBLE else View.INVISIBLE
-        }.turns()
-        timer = clock
+        // Header: a wide settings bar, lock, battery. While recording: time, drops, battery.
         val power = label(batteryText(), 11f)
         power.background = glass(25)
         battery = power
-
         val header = linear(false)
-        header.add(opener, dp(68), dp(60), 2)
-        header.add(Space(this), 0, 1, 0, 1f)
-        header.add(clock, -2, -2)
-        header.add(Space(this), 0, 1, 0, 1f)
-        if (pro) {
-            // One button: locks everything, or puts everything back to automatic
-            val held = anythingHeld()
-            val mark = label(if (held) "↺" else "🔒", if (held) 22f else 16f,
-                if (held) Color.BLACK else Color.WHITE)
-            val lockButton = tile(mark, 25, if (held) ACCENT else theme.panel)
-            lockButton.contentDescription = if (held) "Reset all" else "Lock all"
-            lockButton.setOnClickListener { if (anythingHeld()) resetAll() else lockAll() }
-            header.add(lockButton, dp(50), dp(50))
+        timer = null
+        dropView = null
+        if (recording) {
+            val clock = label("00:00", 13f)
+            val drops = label("0\ndrop", 11f)
+            timer = clock
+            dropView = drops
+            header.add(Space(this), dp(50), 1, 2)
+            header.add(Space(this), 0, 1, 0, 1f)
+            listOf(tile(clock, 16, RED, dp(52)), tile(drops, 16, inner = dp(52))).forEach {
+                header.add(it, dp(60), dp(56), 3)
+                if (!shownRecording) it.appear(-dp(24).toFloat())
+            }
+            header.add(Space(this), 0, 1, 0, 1f)
+        } else {
+            // Each part turns on its own, so the long bar still reads when the phone is sideways
+            val parts = if (size != null) {
+                val out = outputSize(size)
+                listOfNotNull("${out.first}\n${out.second}" to 1.15f, "$chosenFps\nfps" to 1f,
+                    format to 1.15f, if (rawVideo) null else "$bitrate\nMbps" to 1f)
+            } else listOf("PHOTO" to 1f, format to 1f)
+            val bar = linear(false)
+            bar.background = glass(18, theme.panel)
+            bar.addView(label(if (expanded) "▴" else "☰", 14f, ACCENT).turns(), LinearLayout.LayoutParams(dp(28), -2))
+            parts.forEach { (text, weight) ->
+                val part = label(text, 11f, if (expanded) ACCENT else Color.WHITE)
+                part.maxLines = 2
+                val box = FrameLayout(this)
+                box.addView(part.turns(), FrameLayout.LayoutParams(dp(48), -2, Gravity.CENTER))
+                bar.addView(box, LinearLayout.LayoutParams(0, -1, weight))
+            }
+            bar.pressable()
+            bar.setOnClickListener { expanded = !expanded; panel = null; buildOverlay() }
+            header.add(bar, 0, dp(54), 2, 1f)
+            if (pro) {
+                // One button: locks everything, or puts everything back to automatic
+                val held = anythingHeld()
+                val mark = label(if (held) "↺" else "🔒", if (held) 22f else 16f,
+                    if (held) Color.BLACK else Color.WHITE)
+                val lockButton = tile(mark, 25, if (held) ACCENT else theme.panel)
+                lockButton.contentDescription = if (held) "Reset all" else "Lock all"
+                lockButton.setOnClickListener { if (anythingHeld()) resetAll() else lockAll() }
+                header.add(lockButton, dp(50), dp(50), 2)
+            }
         }
-        header.add(power.turns(), dp(50), dp(50))
+        header.add(power.turns(), dp(50), dp(50), 2)
 
         val top = linear(true).apply { setPadding(dp(4), dp(4), dp(4), 0) }
         top.add(header, -1, -2, 2)
         // The processing panel is tall, so it takes the place of the other rows
-        val open = expanded && panel != "process"
+        val open = expanded && panel != "process" && !recording
         if (open) buildSettings(top, size, format)
 
         // Exposure on one card, focus and colour on another
-        if (pro && !open && panel != "process") {
+        if (pro && !open && !recording && panel != "process") {
             val values = linear(false)
             listOf(listOf("iso" to "ISO", "shutter" to "SHUTTER", "ev" to "EV"),
                 listOf("focus" to "FOCUS", "wb" to "WB", "tint" to "TINT")).forEach { group ->
@@ -567,6 +588,7 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
             setOnClickListener { openLast() }
         }.turns()
         gallery.pressable()
+        gallery.visibility = if (recording) View.INVISIBLE else View.VISIBLE
         thumb = gallery
         loadThumbnail()
         val shutter = ShutterView(this)
@@ -589,6 +611,7 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
 
         val bottom = linear(true)
         level.rotation = angle
+        level.visibility = if (recording) View.INVISIBLE else View.VISIBLE
         bottom.add(level, dp(220), dp(30), 0)
         bottom.add(lensRow, -2, -2, 6)
         bottom.add(wheel, dp(220), dp(58), 0)
@@ -605,17 +628,17 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
 
         val statusView = label(message, 12f).apply { setShadowLayer(4f, 0f, 0f, Color.BLACK) }.turns()
         statusView.translationY = statusOffset()
+        statusView.visibility = if (recording) View.GONE else View.VISIBLE
         status = statusView
         controls.addView(statusView, FrameLayout.LayoutParams(-2, -2, Gravity.CENTER))
 
-        if (showHistogram) controls.addView(histogram.turns(),
+        if (showHistogram && !recording) controls.addView(histogram.turns(),
             FrameLayout.LayoutParams(dp(128), dp(64), Gravity.CENTER_VERTICAL or Gravity.END).apply {
                 rightMargin = dp(12)
             })
         updateGuides()
         applyZoomAssist()
         if (recording) tick()
-        if (recording && !shownRecording) clock.appear(-dp(20).toFloat())
         shownExpanded = open
         shownPanel = panel
         shownRecording = recording
@@ -765,7 +788,7 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
     }
 
     private fun updateGuides() {
-        grid.style = gridStyle
+        grid.style = if (recording) "Off" else gridStyle
         grid.matte = ratio()
         grid.invalidate()
     }
@@ -1740,6 +1763,7 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
             s.setRepeatingRequest(b.build(), object : CameraCaptureSession.CaptureCallback() {
                 override fun onCaptureCompleted(s: CameraCaptureSession, r: CaptureRequest, result: TotalCaptureResult) {
                     lastResult = result
+                    if (recording) countMissed(result)
                     rememberCurve(result)
                     if (r.get(CaptureRequest.CONTROL_AWB_MODE) == CameraMetadata.CONTROL_AWB_MODE_AUTO) {
                         result.get(CaptureResult.COLOR_CORRECTION_TRANSFORM)?.let { transform = it }
@@ -1749,6 +1773,14 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
         } catch (e: Exception) {
             say("Preview error: ${e.message}")
         }
+    }
+
+    /** A gap of more than one frame time between exposures means frames were skipped. */
+    private fun countMissed(result: CaptureResult) {
+        val stamp = result.get(CaptureResult.SENSOR_TIMESTAMP) ?: return
+        val frame = 1_000_000_000.0 / chosenFps
+        if (lastStamp != 0L) missed += maxOf(0, ((stamp - lastStamp) / frame).roundToInt() - 1)
+        lastStamp = stamp
     }
 
     // ---------------------------------------------------------------- photo
@@ -1991,8 +2023,8 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
         if (!recording || recordStart == 0L) return
         val seconds = (SystemClock.elapsedRealtime() - recordStart) / 1000
         val clip = rawRecorder
-        view.text = "%02d:%02d".format(seconds / 60, seconds % 60) +
-            (clip?.let { "\n${it.dropped} drop" } ?: "")
+        view.text = "%02d:%02d".format(seconds / 60, seconds % 60)
+        dropView?.text = "${clip?.dropped ?: missed}\ndrop"
         if (clip != null && (clip.failed != null || freeSpace() < 500_000_000L)) {
             stopRecording()
             return
