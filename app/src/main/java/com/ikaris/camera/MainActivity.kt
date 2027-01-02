@@ -94,7 +94,11 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
     private var bitrate = 80
     private var useAvc = false
     private var audioOn = true
-    private var showGrid = false
+    private var gridStyle = "Off"
+    private var sharpenLevel = -1 // -1 follows the processing mode
+    private var noiseLevel = -1
+    private var vignetteFix = true
+    private var phoneCurve: FloatArray? = null
     private var showHistogram = false
     private var rotationSetting = 0
     private var sizeIndex = 0
@@ -301,6 +305,7 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
         lens = index
         if (!isFront(lenses[index])) lastBackLens = index
         lastResult = null
+        phoneCurve = null
         transform = null
         panel = null
         restart()
@@ -421,10 +426,11 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
 
         val top = linear(true)
         top.add(header, -1, -2, 2)
-        if (expanded) buildSettings(top, tall, size, format)
+        // The processing panel is tall, so it takes the place of the other rows
+        if (expanded && panel != "process") buildSettings(top, tall, size, format)
 
         // Exposure values sit directly under the header
-        if (pro) {
+        if (pro && panel != "process") {
             val values = linear(false).apply { setPadding(dp(6), dp(3), dp(6), dp(3)) }
             values.background = glass(22)
             listOf("iso" to "ISO", "shutter" to "SHUTTER", "iris" to "IRIS", "focus" to "FOCUS",
@@ -561,7 +567,11 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
         cell("FLASH", activeFlash(), "flash") { toggle("flash") }
         cell("ASSIST", assistName(), "assist") { toggle("assist") }
         cell("RENDER", "MCRAW", null) { openRenderer() }
-        cell("GRID", if (showGrid) "On" else "Off", null, showGrid) { showGrid = !showGrid; buildOverlay() }
+        cell("GRID", gridStyle, "grid", gridStyle != "Off") { toggle("grid") }
+        cell("VIGNETTE FIX", if (!canDisableShading()) "Phone" else if (vignetteFix) "On" else "Off", null) {
+            if (!canDisableShading()) say("This lens cannot turn vignette correction off")
+            else { vignetteFix = !vignetteFix; updatePreview(); buildOverlay() }
+        }
         cell("SCOPE", "▮▮▮", null, showHistogram) { showHistogram = !showHistogram; buildOverlay() }
         cell("PRO", if (pro) "ON" else "OFF", null, pro) {
             if (!recording) { pro = !pro; panel = null; updatePreview(); buildOverlay() }
@@ -642,7 +652,7 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
     }
 
     private fun updateGuides() {
-        grid.lines = showGrid
+        grid.style = gridStyle
         grid.matte = ratio()
         grid.invalidate()
     }
@@ -677,6 +687,8 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
                 chips("MBPS", listOf(30, 50, 80, 100, 130).map { b -> option("$b", b == bitrate) { bitrate = b } })
                 addBitrateSlider(box)
             }
+            "grid" -> chips("GRID", listOf("Off", "3x3", "4x4", "Golden", "Diagonal", "Center", "Safe area")
+                .map { name -> option(name, name == gridStyle) { gridStyle = name } })
             "process" -> if (!recording) {
                 chips("PROCESSING", listOf("Standard", "Safe", "Minimal", "Native").map { name ->
                     option(name, name == process) {
@@ -685,7 +697,15 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
                     }
                 })
                 box.add(label(processHint(), 11f, 0xFFBBBBBB.toInt()))
+                chips("SHARPEN", listOf(-1, 0, 1, 2, 3).map { level ->
+                    option(levelName(level), level == sharpenLevel) { sharpenLevel = level; updatePreview() }
+                })
+                chips("NOISE REDUCTION", (listOf(-1) + noiseChoices()).map { level ->
+                    option(levelName(level), level == noiseLevel) { noiseLevel = level; updatePreview() }
+                })
+                if (sharpenLevel > 0) box.add(label("Sharpening 1-3 is added to the recording, not the preview", 11f))
                 box.add(label(processReport(), 11f, ACCENT).also { it.tag = "processReport" })
+                chips("", listOf(option("Done", false) { panel = null }))
             }
             "res" -> if (!recording && videoMode && rawVideo) {
                 chips("RAW SIZE", listOf(
@@ -845,17 +865,33 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
     private fun processHint() = when (process) {
         "Safe" -> "Normal contrast. Sharpening off, noise reduction at its lowest."
         "Minimal" -> "Phone colour and contrast. Sharpening and noise reduction off."
-        "Native" -> "Flatter Ikaris curve. Sharpening and noise reduction off."
+        "Native" -> "Lifted shadows and muted colour. Sharpening and noise reduction off."
         else -> "The phone's normal processing."
     }
+
+    private fun levelName(level: Int) = when (level) { -1 -> "Auto"; 0 -> "Off"; else -> "$level" }
+
+    private val noiseModes = intArrayOf(CameraMetadata.NOISE_REDUCTION_MODE_OFF,
+        CameraMetadata.NOISE_REDUCTION_MODE_MINIMAL, CameraMetadata.NOISE_REDUCTION_MODE_FAST,
+        CameraMetadata.NOISE_REDUCTION_MODE_HIGH_QUALITY)
+
+    private fun noiseAvailable() = if (::chars.isInitialized)
+        chars.get(CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES) ?: intArrayOf() else intArrayOf()
+
+    private fun noiseChoices() = (0..3).filter { noiseModes[it] in noiseAvailable() }
+
+    private fun canDisableShading() = ::chars.isInitialized && CameraMetadata.SHADING_MODE_OFF in
+        (chars.get(CameraCharacteristics.SHADING_AVAILABLE_MODES) ?: intArrayOf())
 
     /** What the camera says it actually applied, which may differ from the request. */
     private fun processReport(): String {
         val r = lastResult ?: return ""
         val names = mapOf(0 to "off", 1 to "fast", 2 to "high", 3 to "minimal", 4 to "zero-lag")
-        val noise = names[r.get(CaptureResult.NOISE_REDUCTION_MODE)] ?: "not reported"
-        val edge = names[r.get(CaptureResult.EDGE_MODE)] ?: "not reported"
-        return "Camera reports: noise reduction $noise, sharpening $edge"
+        val noise = names[r.get(CaptureResult.NOISE_REDUCTION_MODE)] ?: "?"
+        val edge = names[r.get(CaptureResult.EDGE_MODE)] ?: "?"
+        val tone = if (r.get(CaptureResult.TONEMAP_MODE) == CameraMetadata.TONEMAP_MODE_CONTRAST_CURVE)
+            "Ikaris" else "phone"
+        return "Camera reports: noise $noise, sharpening $edge, curve $tone"
     }
 
     private fun maxBoost() = if (::chars.isInitialized)
@@ -863,16 +899,56 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
 
     /** Asks the image processor to do less. Only modes the lens lists are requested. */
     private fun applyProcessing(b: CaptureRequest.Builder) {
-        if (process == "Standard" || !videoMode || rawVideo) return
-        val noise = chars.get(CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES) ?: intArrayOf()
-        val edge = chars.get(CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES) ?: intArrayOf()
-        val off = CameraMetadata.NOISE_REDUCTION_MODE_OFF
-        val low = CameraMetadata.NOISE_REDUCTION_MODE_MINIMAL
-        val wanted = if (process == "Safe") listOf(low, CameraMetadata.NOISE_REDUCTION_MODE_FAST, off)
-            else listOf(off, low, CameraMetadata.NOISE_REDUCTION_MODE_FAST)
+        if (!vignetteFix && canDisableShading()) b.set(CaptureRequest.SHADING_MODE, CameraMetadata.SHADING_MODE_OFF)
+        if (!videoMode || rawVideo) return
+        val noise = noiseAvailable()
+        val wanted = when {
+            noiseLevel >= 0 -> listOf(noiseModes[noiseLevel])
+            process == "Safe" -> listOf(noiseModes[1], noiseModes[2], noiseModes[0])
+            process != "Standard" -> listOf(noiseModes[0], noiseModes[1], noiseModes[2])
+            else -> emptyList()
+        }
         wanted.firstOrNull { it in noise }?.let { b.set(CaptureRequest.NOISE_REDUCTION_MODE, it) }
-        if (CameraMetadata.EDGE_MODE_OFF in edge) b.set(CaptureRequest.EDGE_MODE, CameraMetadata.EDGE_MODE_OFF)
-        if (process == "Native" && !logOn && canLog()) applyCurve(b) { x -> 0.025f + 0.95f * x.pow(1 / 2.2f) }
+        // Chosen sharpening levels are added by Ikaris, so the phone's own is switched off
+        val edge = chars.get(CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES) ?: intArrayOf()
+        if ((sharpenLevel >= 0 || process != "Standard") && CameraMetadata.EDGE_MODE_OFF in edge)
+            b.set(CaptureRequest.EDGE_MODE, CameraMetadata.EDGE_MODE_OFF)
+        if (process == "Native" && !logOn && canLog()) applyCurve(b) { x -> nativeCurve(x) }
+    }
+
+    private fun sharpenAmount() = floatArrayOf(0f, 0.25f, 0.5f, 0.9f)[sharpenLevel.coerceAtLeast(0)]
+
+    private fun interpolate(x: Float, xs: FloatArray, ys: FloatArray): Float {
+        if (x <= xs.first()) return ys.first()
+        for (i in 1 until xs.size) if (x <= xs[i])
+            return ys[i - 1] + (ys[i] - ys[i - 1]) * (x - xs[i - 1]) / (xs[i] - xs[i - 1]).coerceAtLeast(1e-6f)
+        return ys.last()
+    }
+
+    /** Tone levels measured from a reference app: phone's normal output in, flat output out. */
+    private val levelsIn = floatArrayOf(0f, 15f, 21f, 27f, 37f, 50f, 58f, 74f, 89f, 98f, 108f, 116f, 131f, 179f, 226f, 255f)
+    private val levelsOut = floatArrayOf(52f, 68f, 77f, 85f, 95f, 106f, 112f, 122f, 131f, 137f, 142f, 147f, 164f, 212f, 228f, 245f)
+
+    private fun nativeCurve(x: Float): Float {
+        val reported = phoneCurve
+        val normal = if (reported != null) interpolate(x, FloatArray(reported.size / 2) { reported[it * 2] },
+            FloatArray(reported.size / 2) { reported[it * 2 + 1] })
+        else if (x <= 0.0031308f) 12.92f * x else 1.055f * x.pow(1 / 2.4f) - 0.055f
+        return interpolate(normal * 255f, levelsIn, levelsOut) / 255f
+    }
+
+    /** Keeps the phone's own tone curve, if the camera reports a believable one. */
+    private fun rememberCurve(result: CaptureResult) {
+        if (result.get(CaptureResult.TONEMAP_MODE) == CameraMetadata.TONEMAP_MODE_CONTRAST_CURVE) return
+        val curve = result.get(CaptureResult.TONEMAP_CURVE) ?: return
+        val count = curve.getPointCount(TonemapCurve.CHANNEL_GREEN)
+        val points = FloatArray(count * 2)
+        for (i in 0 until count) curve.getPoint(TonemapCurve.CHANNEL_GREEN, i).let {
+            points[i * 2] = it.x
+            points[i * 2 + 1] = it.y
+        }
+        val grey = interpolate(0.18f, FloatArray(count) { points[it * 2] }, FloatArray(count) { points[it * 2 + 1] })
+        if (count > 4 && grey in 0.3f..0.6f) phoneCurve = points
     }
 
     private fun applyCurve(b: CaptureRequest.Builder, curve: (Float) -> Float) {
@@ -1403,6 +1479,7 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
             s.setRepeatingRequest(b.build(), object : CameraCaptureSession.CaptureCallback() {
                 override fun onCaptureCompleted(s: CameraCaptureSession, r: CaptureRequest, result: TotalCaptureResult) {
                     lastResult = result
+                    rememberCurve(result)
                     if (r.get(CaptureRequest.CONTROL_AWB_MODE) == CameraMetadata.CONTROL_AWB_MODE_AUTO) {
                         result.get(CaptureResult.COLOR_CORRECTION_TRANSFORM)?.let { transform = it }
                     }
@@ -1619,7 +1696,8 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
             r.setOrientationHint(outputRotation())
             r.prepare()
             val cropped = outWidth != width || outHeight != height
-            val pipe = if (cropped) CropPipe(r.surface, width, height, outWidth, outHeight) else null
+            val pipe = if (cropped || sharpenAmount() > 0f)
+                CropPipe(r.surface, width, height, outWidth, outHeight, sharpenAmount()) else null
             cropPipe = pipe
 
             session?.close()

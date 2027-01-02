@@ -20,7 +20,8 @@ import java.util.concurrent.TimeUnit
  * The buffer is not rotated, matching what the recorder gets directly from the camera.
  */
 class CropPipe(private val target: Surface, private val srcW: Int, private val srcH: Int,
-               private val outW: Int, private val outH: Int) {
+               private val outW: Int, private val outH: Int,
+               private val sharpen: Float = 0f) {
     private val thread = HandlerThread("crop").apply { start() }
     private val handler = Handler(thread.looper)
     private var display = EGL14.EGL_NO_DISPLAY
@@ -71,7 +72,11 @@ class CropPipe(private val target: Surface, private val srcW: Int, private val s
             "attribute vec2 p; attribute vec2 t; varying vec2 v; void main() { gl_Position = vec4(p, 0.0, 1.0); v = t; }"))
         GLES20.glAttachShader(program, shader(GLES20.GL_FRAGMENT_SHADER,
             "#extension GL_OES_EGL_image_external : require\nprecision highp float; varying vec2 v; " +
-            "uniform samplerExternalOES s; void main() { gl_FragColor = texture2D(s, v); }"))
+            "uniform samplerExternalOES s; uniform vec2 d; uniform float a; void main() { " +
+            "vec3 c = texture2D(s, v).rgb; if (a > 0.0) { " +
+            "vec3 n = texture2D(s, v + vec2(d.x, 0.0)).rgb + texture2D(s, v - vec2(d.x, 0.0)).rgb + " +
+            "texture2D(s, v + vec2(0.0, d.y)).rgb + texture2D(s, v - vec2(0.0, d.y)).rgb; " +
+            "c = clamp(c + a * (4.0 * c - n), 0.0, 1.0); } gl_FragColor = vec4(c, 1.0); }"))
         GLES20.glLinkProgram(program)
         val linked = IntArray(1)
         GLES20.glGetProgramiv(program, GLES20.GL_LINK_STATUS, linked, 0)
@@ -97,6 +102,8 @@ class CropPipe(private val target: Surface, private val srcW: Int, private val s
         GLES20.glEnableVertexAttribArray(t)
         GLES20.glVertexAttribPointer(p, 2, GLES20.GL_FLOAT, false, 0, positions)
         GLES20.glVertexAttribPointer(t, 2, GLES20.GL_FLOAT, false, 0, coords)
+        GLES20.glUniform2f(GLES20.glGetUniformLocation(program, "d"), 1f / srcW, 1f / srcH)
+        GLES20.glUniform1f(GLES20.glGetUniformLocation(program, "a"), sharpen)
         GLES20.glViewport(0, 0, outW, outH)
 
         val source = SurfaceTexture(id[0])

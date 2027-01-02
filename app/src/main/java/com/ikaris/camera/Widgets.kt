@@ -12,7 +12,7 @@ import kotlin.math.pow
 
 /** Black bars for the chosen aspect ratio, plus optional rule-of-thirds lines. */
 class Guides(context: Context) : View(context) {
-    var lines = false
+    var style = "Off"
     var matte = 0f // long side / short side, 0 for none
     private val paint = Paint()
 
@@ -34,12 +34,31 @@ class Guides(context: Context) : View(context) {
             canvas.drawRect(0f, 0f, left, height.toFloat(), paint)
             canvas.drawRect(left + w, 0f, width.toFloat(), height.toFloat(), paint)
         }
-        if (!lines) return
-        paint.color = 0x66FFFFFF
+        if (style == "Off") return
+        paint.color = 0x80FFFFFF.toInt()
         paint.strokeWidth = 2f
-        for (i in 1..2) {
-            canvas.drawLine(left + w * i / 3, top, left + w * i / 3, top + h, paint)
-            canvas.drawLine(left, top + h * i / 3, left + w, top + h * i / 3, paint)
+        fun down(f: Float) = canvas.drawLine(left + w * f, top, left + w * f, top + h, paint)
+        fun across(f: Float) = canvas.drawLine(left, top + h * f, left + w, top + h * f, paint)
+        fun both(vararg at: Float) = at.forEach { down(it); across(it) }
+        when (style) {
+            "3x3" -> both(1f / 3, 2f / 3)
+            "4x4" -> both(0.25f, 0.5f, 0.75f)
+            "Golden" -> both(0.382f, 0.618f)
+            "Diagonal" -> {
+                canvas.drawLine(left, top, left + w, top + h, paint)
+                canvas.drawLine(left + w, top, left, top + h, paint)
+            }
+            "Center" -> {
+                val arm = minOf(w, h) / 14
+                canvas.drawLine(left + w / 2 - arm, top + h / 2, left + w / 2 + arm, top + h / 2, paint)
+                canvas.drawLine(left + w / 2, top + h / 2 - arm, left + w / 2, top + h / 2 + arm, paint)
+            }
+            "Safe area" -> {
+                paint.style = Paint.Style.STROKE
+                canvas.drawRect(left + w * 0.05f, top + h * 0.05f, left + w * 0.95f, top + h * 0.95f, paint)
+                canvas.drawRect(left + w * 0.1f, top + h * 0.1f, left + w * 0.9f, top + h * 0.9f, paint)
+                paint.style = Paint.Style.FILL
+            }
         }
     }
 }
