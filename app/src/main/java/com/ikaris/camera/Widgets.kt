@@ -158,3 +158,159 @@ class Theme(val title: String, val accent: Int, val panel: Int, val line: Int) {
         }
     }
 }
+
+/** Shrinks slightly while a finger is on the view. Clicks still work. */
+@android.annotation.SuppressLint("ClickableViewAccessibility")
+fun View.pressable() {
+    setOnTouchListener { v, e ->
+        when (e.actionMasked) {
+            android.view.MotionEvent.ACTION_DOWN ->
+                v.animate().scaleX(0.92f).scaleY(0.92f).setDuration(80).start()
+            android.view.MotionEvent.ACTION_UP, android.view.MotionEvent.ACTION_CANCEL ->
+                v.animate().scaleX(1f).scaleY(1f).setDuration(220)
+                    .setInterpolator(android.view.animation.OvershootInterpolator(2.5f)).start()
+        }
+        false
+    }
+}
+
+/** Fades in while sliding from an offset given in pixels. */
+fun View.appear(fromY: Float, delay: Long = 0) {
+    alpha = 0f
+    translationY = fromY
+    animate().alpha(1f).translationY(0f).setStartDelay(delay).setDuration(240)
+        .setInterpolator(android.view.animation.DecelerateInterpolator(1.8f)).start()
+}
+
+/** Record button whose ring stays still while the centre morphs between circle and square. */
+class ShutterView(context: Context) : View(context) {
+    private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private var square = 0f
+    private var tint = -1
+
+    fun show(color: Int, recording: Boolean, fromRecording: Boolean, fromColor: Int) {
+        val end = if (recording) 1f else 0f
+        val start = if (fromRecording) 1f else 0f
+        square = start
+        tint = fromColor
+        android.animation.ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = 260
+            interpolator = android.view.animation.DecelerateInterpolator()
+            addUpdateListener {
+                val t = it.animatedValue as Float
+                square = start + (end - start) * t
+                tint = android.animation.ArgbEvaluator().evaluate(t, fromColor, color) as Int
+                invalidate()
+            }
+            start()
+        }
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        val size = minOf(width, height).toFloat()
+        val cx = width / 2f
+        val cy = height / 2f
+        paint.color = 0xFFFFFFFF.toInt()
+        paint.style = Paint.Style.STROKE
+        paint.strokeWidth = size * 0.045f
+        canvas.drawCircle(cx, cy, size / 2 - paint.strokeWidth, paint)
+        paint.style = Paint.Style.FILL
+        paint.color = tint
+        val half = size * (0.40f - 0.18f * square)
+        val round = half * (1f - 0.75f * square)
+        canvas.drawRoundRect(cx - half, cy - half, cx + half, cy + half, round, round, paint)
+    }
+}
+
+/** A horizontal wheel of choices: drag or flick it, or tap a neighbour. */
+class ModeWheel(context: Context) : View(context) {
+    private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        textAlign = Paint.Align.CENTER
+        typeface = android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.BOLD)
+    }
+    private val density = resources.displayMetrics.density
+    private val spacing = 78 * density
+    private var items = emptyList<String>()
+    private var accent = -1
+    private var position = 0f
+    private var selected = 0
+    private var downX = 0f
+    private var downPosition = 0f
+    private var dragged = false
+    private var speed: android.view.VelocityTracker? = null
+    private var glide: android.animation.ValueAnimator? = null
+    var onPick: (Int) -> Unit = {}
+    var allowed: () -> Boolean = { true }
+
+    fun set(names: List<String>, index: Int, color: Int) {
+        items = names
+        accent = color
+        selected = index
+        if (glide?.isRunning != true) position = index.toFloat()
+        invalidate()
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        val middle = width / 2f
+        items.forEachIndexed { i, name ->
+            val distance = kotlin.math.abs(i - position)
+            val near = (1f - distance).coerceIn(0f, 1f)
+            paint.textSize = (12f + 3f * near) * density
+            paint.color = if (near > 0.5f) accent else 0xFFFFFFFF.toInt()
+            paint.alpha = (255 * (1f - 0.45f * distance.coerceAtMost(1f))).toInt()
+            canvas.drawText(name, middle + (i - position) * spacing, height / 2f + paint.textSize / 3, paint)
+        }
+        paint.color = accent
+        canvas.drawCircle(middle, height - 3 * density, 2 * density, paint)
+    }
+
+    private fun settle(target: Int) {
+        glide?.cancel()
+        glide = android.animation.ValueAnimator.ofFloat(position, target.toFloat()).apply {
+            duration = 220
+            interpolator = android.view.animation.DecelerateInterpolator(1.6f)
+            addUpdateListener { position = it.animatedValue as Float; invalidate() }
+            addListener(object : android.animation.AnimatorListenerAdapter() {
+                override fun onAnimationEnd(animation: android.animation.Animator) {
+                    if (target != selected && position == target.toFloat()) {
+                        selected = target
+                        onPick(target)
+                    }
+                }
+            })
+            start()
+        }
+    }
+
+    @android.annotation.SuppressLint("ClickableViewAccessibility")
+    override fun onTouchEvent(e: android.view.MotionEvent): Boolean {
+        if (!allowed() || items.isEmpty()) return true
+        when (e.actionMasked) {
+            android.view.MotionEvent.ACTION_DOWN -> {
+                glide?.cancel()
+                parent?.requestDisallowInterceptTouchEvent(true)
+                downX = e.x
+                downPosition = position
+                dragged = false
+                speed = android.view.VelocityTracker.obtain()
+                speed?.addMovement(e)
+            }
+            android.view.MotionEvent.ACTION_MOVE -> {
+                speed?.addMovement(e)
+                if (kotlin.math.abs(e.x - downX) > 6 * density) dragged = true
+                if (dragged) position = (downPosition - (e.x - downX) / spacing).coerceIn(0f, items.size - 1f)
+                invalidate()
+            }
+            android.view.MotionEvent.ACTION_UP, android.view.MotionEvent.ACTION_CANCEL -> {
+                speed?.addMovement(e)
+                speed?.computeCurrentVelocity(1000)
+                val flick = -(speed?.xVelocity ?: 0f) / spacing * 0.12f
+                speed?.recycle()
+                speed = null
+                val goal = if (dragged) position + flick else position + (e.x - width / 2f) / spacing
+                settle(kotlin.math.round(goal).toInt().coerceIn(0, items.size - 1))
+            }
+        }
+        return true
+    }
+}

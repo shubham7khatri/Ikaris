@@ -91,6 +91,14 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
     private var saveRaw = true
     private var logOn = false
     private var chosenFps = 30
+    private var ev = 0 // exposure compensation, in the camera's own steps
+    private var shownExpanded = false
+    private var shownPanel: String? = null
+    private var shownRecording = false
+    private var shownShutterColor = -1
+    private var shownLens = -1
+    private lateinit var wheel: ModeWheel
+    private lateinit var veil: View
     private var bitrate = 80
     private var useAvc = false
     private var audioOn = true
@@ -193,6 +201,10 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
         grid = Guides(this)
         peaks = Peaking(this, previewMatrix)
         level = Level(this)
+        wheel = ModeWheel(this)
+        wheel.allowed = { !recording && !busy }
+        wheel.onPick = { index -> setVideoMode(index == 0) }
+        veil = View(this).apply { setBackgroundColor(Color.BLACK); alpha = 0f }
         histogram = Histogram(this)
         controls = FrameLayout(this)
         root = FrameLayout(this).apply {
@@ -200,6 +212,7 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
             addView(texture, FrameLayout.LayoutParams(-1, -1, Gravity.CENTER))
             addView(peaks, FrameLayout.LayoutParams(-1, -1, Gravity.CENTER))
             addView(grid, FrameLayout.LayoutParams(-1, -1, Gravity.CENTER))
+            addView(veil, FrameLayout.LayoutParams(-1, -1))
             addView(controls, FrameLayout.LayoutParams(-1, -1))
             addOnLayoutChangeListener { _, l, t, r, b, ol, ot, orr, ob ->
                 if (r - l != orr - ol || b - t != ob - ot) post { sizePreview() }
@@ -355,6 +368,7 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
             setPadding(dp(14), dp(6), dp(14), dp(6))
             minWidth = dp(44)
             minHeight = dp(40)
+            pressable()
             setOnClickListener { onClick() }
         }
 
@@ -376,19 +390,10 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
 
     private fun detach(v: View) { (v.parent as? ViewGroup)?.removeView(v) }
 
-    private fun shutterDrawable(): Drawable {
-        val ring = GradientDrawable().apply { shape = GradientDrawable.OVAL; setStroke(dp(3), Color.WHITE) }
-        val core = GradientDrawable().apply {
-            setColor(if (videoMode) RED else Color.WHITE)
-            cornerRadius = dp(if (recording) 6 else 40).toFloat()
-        }
-        val inset = dp(if (recording) 20 else 6)
-        return LayerDrawable(arrayOf<Drawable>(ring, core)).apply { setLayerInset(1, inset, inset, inset, inset) }
-    }
-
     private fun buildOverlay() {
         controls.removeAllViews()
         detach(level)
+        detach(wheel)
         detach(histogram)
         val tall = portrait
         val size = if (videoMode) videoSize() else null
@@ -404,6 +409,7 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
         val opener = label("☰  $summary  ${if (expanded) "▴" else "▾"}", 12f, if (expanded) ACCENT else Color.WHITE)
         opener.setPadding(dp(14), 0, dp(14), 0)
         opener.background = glass(20)
+        opener.pressable()
         opener.setOnClickListener { expanded = !expanded; panel = null; buildOverlay() }
 
         val clock = label("", 14f).apply {
@@ -433,19 +439,31 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
         if (pro && panel != "process") {
             val values = linear(false).apply { setPadding(dp(6), dp(3), dp(6), dp(3)) }
             values.background = glass(22)
-            listOf("iso" to "ISO", "shutter" to "SHUTTER", "iris" to "IRIS", "focus" to "FOCUS",
+            listOf("iso" to "ISO", "shutter" to "SHUTTER", "ev" to "EV", "focus" to "FOCUS",
                 "wb" to "WB", "tint" to "TINT").forEach { (key, title) ->
                 val cell = linear(true)
                 val locked = isLocked(key)
+                val changed = locked || panel == key || (key == "ev" && ev != 0)
                 cell.add(label(if (locked) "$title 🔒" else title, 9f, 0xFFBBBBBB.toInt()), -2, -2, 0)
-                cell.add(label(valueText(key), 13f, if (locked || panel == key) ACCENT else Color.WHITE)
-                    .also { it.tag = key }, -2, -2, 0)
-                if (key != "iris") cell.setOnClickListener { toggle(key) }
-                if (tall) values.add(cell, 0, -2, 0, 1f) else values.add(cell, dp(70), -2, 0)
+                cell.add(label(valueText(key), 12f, if (changed) ACCENT else Color.WHITE)
+                    .also { it.tag = key; it.maxLines = 1 }, -2, -2, 0)
+                cell.pressable()
+                cell.setOnClickListener { toggle(key) }
+                if (tall) values.add(cell, 0, -2, 0, 1f) else values.add(cell, dp(62), -2, 0)
             }
+            // One button: locks everything, or puts everything back to automatic
+            val held = anythingHeld()
+            val all = label(if (held) "↺\nRESET" else "🔒\nALL", 10f, if (held) Color.BLACK else Color.WHITE)
+            all.background = glass(16, if (held) ACCENT else theme.panel)
+            all.pressable()
+            all.setOnClickListener { if (anythingHeld()) resetAll() else lockAll() }
+            values.add(all, dp(46), dp(36), 0)
             top.add(values, if (tall) -1 else -2, -2, 2)
         }
-        buildPanel()?.let { top.add(it, -2, -2, 2) }
+        buildPanel()?.let {
+            top.add(it, -2, -2, 2)
+            if (panel != shownPanel) it.appear(-dp(14).toFloat())
+        }
 
         // Lens switcher, centred
         val lensRow = linear(false).apply { setPadding(dp(4), dp(2), dp(4), dp(2)) }
@@ -457,22 +475,27 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
                 val dot = label(zoomName(lenses[i]) + if (on) "x" else "", if (on) 14f else 12f,
                     if (on) ACCENT else Color.WHITE)
                 dot.background = glass(24, if (on) 0xFF000000.toInt() else theme.panel)
+                dot.pressable()
                 dot.setOnClickListener { selectLens(i) }
+                if (on && lens != shownLens) {
+                    dot.scaleX = 0.6f
+                    dot.scaleY = 0.6f
+                    dot.animate().scaleX(1f).scaleY(1f).setDuration(280)
+                        .setInterpolator(android.view.animation.OvershootInterpolator(2f)).start()
+                }
                 lensRow.add(dot, dp(if (on) 42 else 36), dp(if (on) 42 else 36), 3)
             }
 
-        // Mode tabs
-        val tabs = linear(false).apply { setPadding(dp(8), 0, dp(8), 0) }
+        // Mode wheel, with the settings button beside it
+        wheel.set(listOf("VIDEO", "PHOTO"), if (videoMode) 0 else 1, ACCENT)
+        val tabs = linear(false).apply { setPadding(dp(4), 0, dp(4), 0) }
         tabs.background = glass(24)
-        fun tab(name: String, on: Boolean, click: () -> Unit) {
-            val item = label(name, 12f, if (on) ACCENT else Color.WHITE)
-            item.setPadding(dp(16), dp(9), dp(16), dp(9))
-            item.setOnClickListener { click() }
-            tabs.add(item, -2, -2, 0)
-        }
-        tab("VIDEO", videoMode) { setVideoMode(true) }
-        tab("PHOTO", !videoMode) { setVideoMode(false) }
-        tab("MORE", panel == "settings") { toggle("settings") }
+        tabs.add(wheel, dp(170), dp(38), 0)
+        val more = label("MORE", 12f, if (panel == "settings") ACCENT else Color.WHITE)
+        more.setPadding(dp(12), dp(9), dp(12), dp(9))
+        more.pressable()
+        more.setOnClickListener { toggle("settings") }
+        tabs.add(more, -2, -2, 0)
 
         // Capture buttons
         val gallery = ImageView(this).apply {
@@ -483,8 +506,10 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
         }
         thumb = gallery
         loadThumbnail()
-        val shutter = View(this)
-        shutter.background = shutterDrawable()
+        val shutter = ShutterView(this)
+        val color = if (videoMode) RED else Color.WHITE
+        shutter.show(color, recording, shownRecording, shownShutterColor)
+        shutter.pressable()
         shutter.setOnClickListener {
             if (videoMode) { if (recording) stopRecording() else startRecording() } else takePhoto()
         }
@@ -492,6 +517,12 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
         val flipButton = pill("⟲", null) { flip() }
         flipButton.textSize = 22f
         flipButton.background = glass(26)
+        flipButton.pressable()
+        flipButton.setOnClickListener {
+            if (recording || busy) return@setOnClickListener
+            flipButton.animate().rotationBy(180f).setDuration(280).start()
+            root.postDelayed({ flip() }, 140)
+        }
 
         val statusView = label(message, 12f).apply { setShadowLayer(4f, 0f, 0f, Color.BLACK) }
         status = statusView
@@ -535,6 +566,12 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
         updateGuides()
         applyZoomAssist()
         if (recording) tick()
+        if (recording && !shownRecording) clock.appear(-dp(20).toFloat())
+        shownExpanded = expanded && panel != "process"
+        shownPanel = panel
+        shownRecording = recording
+        shownShutterColor = color
+        shownLens = lens
     }
 
     /** The expanded settings: equal cells, in two rows on a portrait screen. */
@@ -551,6 +588,7 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
             box.add(text, -1, dp(18), 0)
             box.setPadding(dp(3), 0, dp(3), 0)
             box.background = glass(14)
+            box.pressable()
             box.setOnClickListener { click() }
             cells.add(box)
         }
@@ -577,8 +615,9 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
             if (!recording) { pro = !pro; panel = null; updatePreview(); buildOverlay() }
         }
         val perRow = if (tall) 5 else if (cells.size > 10) (cells.size + 1) / 2 else cells.size
-        cells.chunked(perRow).forEach { group ->
+        cells.chunked(perRow).forEachIndexed { line, group ->
             val row = linear(false)
+            if (!shownExpanded) row.appear(-dp(18).toFloat(), line * 55L)
             group.forEach { row.add(it, 0, dp(44), 3, 1f) }
             repeat(perRow - group.size) { row.add(Space(this), 0, 1, 3, 1f) }
             top.add(row, -1, -2, 0)
@@ -651,6 +690,10 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
         startActivity(intent)
     }
 
+    private fun reveal() {
+        veil.animate().alpha(0f).setStartDelay(90).setDuration(260).start()
+    }
+
     private fun updateGuides() {
         grid.style = gridStyle
         grid.matte = ratio()
@@ -676,6 +719,7 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
                 row.add(label(name, 13f, if (on) Color.BLACK else Color.WHITE).apply {
                     background = glass(16, if (on) ACCENT else theme.panel)
                     setPadding(dp(12), dp(6), dp(12), dp(6))
+                    pressable()
                     setOnClickListener { pick(); buildOverlay() }
                 }, -2, -2, 3)
             }
@@ -711,7 +755,7 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
                 chips("RAW SIZE", listOf(
                     option("Half (lighter)", rawHalf) { rawHalf = true },
                     option("Full (may drop frames)", !rawHalf) { rawHalf = false }))
-                chips("FPS", listOf(24, 30).map { f -> option("$f", f == chosenFps) { chosenFps = f; updatePreview() } })
+                chips("FPS", listOf(24, 30, 60).map { f -> option("$f", f == chosenFps) { chosenFps = f; updatePreview() } })
             } else if (!recording && videoMode) {
                 val sizes = videoSizes()
                 chips("SIZE", sizes.mapIndexed { i, (w, h) ->
@@ -719,7 +763,7 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
                         sizeIndex = i; restart()
                     }
                 })
-                chips("FPS", listOf(24, 30).map { f -> option("$f", f == chosenFps) { chosenFps = f; updatePreview() } })
+                chips("FPS", listOf(24, 30, 60).map { f -> option("$f", f == chosenFps) { chosenFps = f; updatePreview() } })
             }
             "stab" -> if (!recording) chips("STABILIZE", stabOptions().map { name ->
                 option(name, name == activeStab()) { stabMode = name; updatePreview() }
@@ -771,6 +815,16 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
                 chips("", listOf(option("Audio", audioOn) { audioOn = !audioOn },
                     option("Open MCRAW renderer", false) { openRenderer() }))
             }
+            "ev" -> {
+                if (!::chars.isInitialized) return null
+                if (evRange().first == evRange().last) box.add(label("This lens has no exposure compensation"))
+                else if (isLocked("iso") && isLocked("shutter"))
+                    box.add(label("ISO and shutter are both locked. Unlock one to use EV."))
+                else {
+                    chips("", listOf(option("RESET 0", ev == 0) { ev = 0; updatePreview() }))
+                    addSlider(box, "ev")
+                }
+            }
             else -> {
                 if (!::chars.isInitialized) return null
                 val exposureKey = key == "iso" || key == "shutter"
@@ -810,6 +864,7 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
                 max = if (videoMode) (1_000_000_000L / chosenFps).toDouble() else r.upper.toDouble()
                 start = exposure.toDouble(); log = true
             }
+            "ev" -> { min = evRange().first.toDouble(); max = evRange().last.toDouble(); start = ev.toDouble() }
             "focus" -> { min = 0.0; max = nearest().toDouble(); start = focus.toDouble() }
             "wb" -> { min = 2300.0; max = 10000.0; start = kelvin.toDouble() }
             else -> { min = -50.0; max = 50.0; start = tint.toDouble() }
@@ -824,11 +879,12 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
         bar.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
             override fun onProgressChanged(s: SeekBar, p: Int, fromUser: Boolean) {
                 if (!fromUser) return
-                if (!isLocked(key)) lock(key)
+                if (key != "ev" && !isLocked(key)) lock(key)
                 val v = if (log) min * (max / min).pow(p / 1000.0) else min + (max - min) * p / 1000
                 when (key) {
                     "iso" -> iso = v.roundToInt()
                     "shutter" -> exposure = v.toLong()
+                    "ev" -> ev = v.roundToInt()
                     "focus" -> focus = v.toFloat()
                     "wb" -> { kelvin = (v / 50).roundToInt() * 50; applyKelvin() }
                     else -> { tint = v.roundToInt(); applyKelvin() }
@@ -966,7 +1022,7 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
     private fun say(text: String) = runOnUiThread { message = text; status?.text = text }
 
     private fun refreshValues() {
-        listOf("iso", "shutter", "focus", "wb", "tint").forEach {
+        listOf("iso", "shutter", "ev", "focus", "wb", "tint").forEach {
             controls.findViewWithTag<TextView>(it)?.text = valueText(it)
         }
     }
@@ -980,8 +1036,8 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
                 val ns = if (lockShutter || lockIso) exposure else r?.get(CaptureResult.SENSOR_EXPOSURE_TIME)
                 if (ns == null) "-" else if (ns < 500_000_000L) "1/${(1e9 / ns).roundToInt()}" else "%.1fs".format(ns / 1e9)
             }
-            "iris" -> if (::chars.isInitialized)
-                chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_APERTURES)?.firstOrNull()?.let { "f$it" } ?: "-" else "-"
+            "ev" -> if (isLocked("iso") && isLocked("shutter")) "—"
+                else if (ev == 0) "0.0" else "%+.1f".format(ev * evStep())
             "focus" -> {
                 val d = if (lockFocus) focus else r?.get(CaptureResult.LENS_FOCUS_DISTANCE) ?: 0f
                 if (d < 0.05f) "∞" else "%.2fm".format(1 / d)
@@ -1041,6 +1097,44 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
             else -> lockWb = false
         }
         updatePreview()
+    }
+
+    private fun evRange(): IntRange {
+        val range = if (::chars.isInitialized)
+            chars.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE) else null
+        return if (range == null) 0..0 else range.lower..range.upper
+    }
+
+    private fun evStep() = if (::chars.isInitialized)
+        chars.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP)?.toFloat() ?: 0f else 0f
+
+    /** EV only applies in Pro, where its control can be seen. */
+    private fun bias() = if (pro) ev else 0
+
+    private fun anythingHeld() = listOf("iso", "shutter", "focus", "wb").any { isLocked(it) } || ev != 0
+
+    /** Freeze exposure, focus and white balance at what they are right now. */
+    private fun lockAll() {
+        if (lastResult == null) return say("Camera is still starting")
+        if (manualSensor()) { lock("iso"); lock("shutter") }
+        if (nearest() > 0f) lock("focus")
+        if (transform != null) lock("wb")
+        panel = null
+        buildOverlay()
+    }
+
+    private fun resetAll() {
+        lockIso = false
+        lockShutter = false
+        lockFocus = false
+        lockWb = false
+        ev = 0
+        tint = 0
+        boost = 100
+        panel = null
+        holding = false
+        updatePreview()
+        buildOverlay()
     }
 
     // ---------------------------------------------------------------- white balance
@@ -1131,11 +1225,11 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
         val shutterLocked = isLocked("shutter")
         if (!isoLocked && !shutterLocked) {
             // Remember the brightness full auto chose, to hold it once one value is locked
-            if (lastResult != null) targetLight = light.coerceIn(0.08f, 0.3f)
+            if (lastResult != null) targetLight = (light / 2f.pow(bias() * evStep())).coerceIn(0.08f, 0.3f)
             return
         }
         if (isoLocked && shutterLocked || !manualSensor()) return
-        val error = ln(targetLight / light.coerceAtLeast(0.001f))
+        val error = ln(targetLight * 2f.pow(bias() * evStep()) / light.coerceAtLeast(0.001f))
         if (abs(error) < 0.12f) return
         val factor = exp(error * 0.4f).coerceIn(0.75f, 1.33f)
         if (isoLocked) {
@@ -1292,6 +1386,8 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
             b.set(CaptureRequest.CONTROL_AWB_MODE, CameraMetadata.CONTROL_AWB_MODE_AUTO)
         }
 
+        if (evRange().first != evRange().last)
+            b.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, bias().coerceIn(evRange()))
         applyProcessing(b)
         if (logOn && videoMode && canLog()) applyCurve(b) { x -> LogCurve.encode(x) }
         if (maxBoost() > 100) b.set(CaptureRequest.CONTROL_POST_RAW_SENSITIVITY_BOOST,
@@ -1460,7 +1556,7 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
                 }
             }
         }
-        createSession(surfaces) { updatePreview() }
+        createSession(surfaces) { updatePreview(); reveal() }
     }
 
     private fun updatePreview() {
@@ -1683,7 +1779,8 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
             r.setVideoEncoder(if (avc) MediaRecorder.VideoEncoder.H264 else MediaRecorder.VideoEncoder.HEVC)
             // 8 MP at 30 fps needs H.264 High profile, level 5.1
             if (avc) r.setVideoEncodingProfileLevel(MediaCodecInfo.CodecProfileLevel.AVCProfileHigh,
-                MediaCodecInfo.CodecProfileLevel.AVCLevel51)
+                if (chosenFps > 30) MediaCodecInfo.CodecProfileLevel.AVCLevel52
+                else MediaCodecInfo.CodecProfileLevel.AVCLevel51)
             val (outWidth, outHeight) = cropSize(width, height, videoRatio)
             r.setVideoSize(outWidth, outHeight)
             r.setVideoFrameRate(chosenFps)
@@ -1941,6 +2038,10 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
     }
 
     private fun restart() {
+        veil.animate().cancel()
+        veil.alpha = 1f
+        // Never leave the screen black if the camera fails to start
+        veil.postDelayed({ reveal() }, 1500)
         close()
         openCamera()
     }
