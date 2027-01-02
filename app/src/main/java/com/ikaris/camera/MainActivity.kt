@@ -424,51 +424,65 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
         battery = power
 
         val header = linear(false)
-        header.add(opener, -2, dp(40))
+        header.add(opener, -2, dp(42))
         header.add(Space(this), 0, 1, 0, 1f)
-        header.add(clock, -2, -2)
-        header.add(Space(this), 0, 1, 0, 1f)
-        header.add(power, -2, dp(40))
-
-        val top = linear(true)
-        top.add(header, -1, -2, 2)
-        // The processing panel is tall, so it takes the place of the other rows
-        if (expanded && panel != "process") buildSettings(top, tall, size, format)
-
-        // Exposure values sit directly under the header
-        if (pro && panel != "process") {
-            val values = linear(false).apply { setPadding(dp(6), dp(3), dp(6), dp(3)) }
-            values.background = glass(22)
-            listOf("iso" to "ISO", "shutter" to "SHUTTER", "ev" to "EV", "focus" to "FOCUS",
-                "wb" to "WB", "tint" to "TINT").forEach { (key, title) ->
-                val cell = linear(true)
-                val locked = isLocked(key)
-                val changed = locked || panel == key || (key == "ev" && ev != 0)
-                cell.add(label(if (locked) "$title 🔒" else title, 9f, 0xFFBBBBBB.toInt()), -2, -2, 0)
-                cell.add(label(valueText(key), 12f, if (changed) ACCENT else Color.WHITE)
-                    .also { it.tag = key; it.maxLines = 1 }, -2, -2, 0)
-                cell.pressable()
-                cell.setOnClickListener { toggle(key) }
-                if (tall) values.add(cell, 0, -2, 0, 1f) else values.add(cell, dp(62), -2, 0)
-            }
+        if (pro) {
             // One button: locks everything, or puts everything back to automatic
             val held = anythingHeld()
-            val all = label(if (held) "↺\nRESET" else "🔒\nALL", 10f, if (held) Color.BLACK else Color.WHITE)
-            all.background = glass(16, if (held) ACCENT else theme.panel)
-            all.pressable()
-            all.setOnClickListener { if (anythingHeld()) resetAll() else lockAll() }
-            values.add(all, dp(46), dp(36), 0)
+            val lockAll = label(if (held) "↺" else "🔒", if (held) 20f else 15f,
+                if (held) Color.BLACK else Color.WHITE)
+            lockAll.background = glass(21, if (held) ACCENT else theme.panel)
+            lockAll.contentDescription = if (held) "Reset all" else "Lock all"
+            lockAll.pressable()
+            lockAll.setOnClickListener { if (anythingHeld()) resetAll() else lockAll() }
+            header.add(lockAll, dp(42), dp(42))
+        }
+        header.add(power, -2, dp(42))
+
+        val top = linear(true).apply { setPadding(dp(4), dp(4), dp(4), 0) }
+        top.add(header, -1, -2, 2)
+        if (recording) {
+            top.add(clock, -2, -2, 2)
+            (clock.layoutParams as LinearLayout.LayoutParams).gravity = Gravity.CENTER_HORIZONTAL
+        }
+        // The processing panel is tall, so it takes the place of the other rows
+        val open = expanded && panel != "process"
+        if (open) buildSettings(top, tall, size, format)
+
+        // Exposure on one card, focus and colour on another
+        if (pro && !open && panel != "process") {
+            val values = linear(false)
+            listOf(listOf("iso" to "ISO", "shutter" to "SHUTTER", "ev" to "EV"),
+                listOf("focus" to "FOCUS", "wb" to "WB", "tint" to "TINT")).forEach { group ->
+                val card = linear(false).apply { setPadding(dp(4), dp(5), dp(4), dp(5)) }
+                card.background = glass(16)
+                group.forEach { (key, title) ->
+                    val cell = linear(true)
+                    val locked = isLocked(key)
+                    val changed = locked || panel == key || (key == "ev" && ev != 0)
+                    cell.add(label(if (locked) "$title 🔒" else title, 9f, 0xFFBBBBBB.toInt()), -2, -2, 0)
+                    cell.add(label(valueText(key), 13f, if (changed) ACCENT else Color.WHITE)
+                        .also { it.tag = key; it.maxLines = 1 }, -2, -2, 1)
+                    cell.pressable()
+                    cell.setOnClickListener { toggle(key) }
+                    if (tall) card.add(cell, 0, -2, 0, 1f) else card.add(cell, dp(64), -2, 0)
+                }
+                if (tall) values.add(card, 0, -2, 4, 1f) else values.add(card, -2, -2, 6)
+            }
             top.add(values, if (tall) -1 else -2, -2, 2)
+            (values.layoutParams as LinearLayout.LayoutParams).gravity = Gravity.CENTER_HORIZONTAL
         }
         buildPanel()?.let {
-            top.add(it, -2, -2, 2)
+            top.add(it, -2, -2, 4)
+            (it.layoutParams as LinearLayout.LayoutParams).gravity = Gravity.CENTER_HORIZONTAL
             if (panel != shownPanel) it.appear(-dp(14).toFloat())
         }
 
         // Lens switcher, centred
         val lensRow = linear(false).apply { setPadding(dp(4), dp(2), dp(4), dp(2)) }
         lensRow.background = glass(28)
-        if (!recording) lenses.indices.filter { !isFront(lenses[it]) }
+        if (recording || open) lensRow.visibility = View.GONE
+        else lenses.indices.filter { !isFront(lenses[it]) }
             .sortedBy { equivalent(manager.getCameraCharacteristics(lenses[it])) }
             .forEach { i ->
                 val on = i == lens
@@ -486,16 +500,10 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
                 lensRow.add(dot, dp(if (on) 42 else 36), dp(if (on) 42 else 36), 3)
             }
 
-        // Mode wheel, with the settings button beside it
+        // Mode wheel: under the lenses in portrait, off the picture in landscape
+        wheel.vertical = !tall
         wheel.set(listOf("VIDEO", "PHOTO"), if (videoMode) 0 else 1, ACCENT)
-        val tabs = linear(false).apply { setPadding(dp(4), 0, dp(4), 0) }
-        tabs.background = glass(24)
-        tabs.add(wheel, dp(170), dp(38), 0)
-        val more = label("MORE", 12f, if (panel == "settings") ACCENT else Color.WHITE)
-        more.setPadding(dp(12), dp(9), dp(12), dp(9))
-        more.pressable()
-        more.setOnClickListener { toggle("settings") }
-        tabs.add(more, -2, -2, 0)
+        wheel.visibility = if (recording) View.INVISIBLE else View.VISIBLE
 
         // Capture buttons
         val gallery = ImageView(this).apply {
@@ -514,9 +522,10 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
             if (videoMode) { if (recording) stopRecording() else startRecording() } else takePhoto()
         }
         shutterButton = shutter
-        val flipButton = pill("⟲", null) { flip() }
-        flipButton.textSize = 22f
+        val flipButton = FlipView(this)
         flipButton.background = glass(26)
+        flipButton.contentDescription = "Switch camera"
+        flipButton.visibility = if (recording) View.INVISIBLE else View.VISIBLE
         flipButton.pressable()
         flipButton.setOnClickListener {
             if (recording || busy) return@setOnClickListener
@@ -530,8 +539,8 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
         val bottom = linear(true)
         bottom.add(level, dp(220), dp(30), 0)
         bottom.add(statusView, -2, -2, 0)
-        bottom.add(lensRow, -2, -2, 3)
-        bottom.add(tabs, -2, -2, 3)
+        bottom.add(lensRow, -2, -2, 6)
+        if (tall) bottom.add(wheel, dp(220), dp(40), 4)
 
         if (tall) {
             val buttons = linear(false)
@@ -540,17 +549,23 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
             buttons.add(shutter, dp(76), dp(76))
             buttons.add(Space(this), 0, 1, 0, 1f)
             buttons.add(flipButton, dp(52), dp(52))
-            buttons.setPadding(dp(24), 0, dp(24), dp(8))
+            buttons.gravity = Gravity.CENTER_VERTICAL
+            buttons.setPadding(dp(28), 0, dp(28), dp(14))
             bottom.add(buttons, -1, -2)
             controls.addView(bottom, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM))
             controls.addView(top, FrameLayout.LayoutParams(-1, -2, Gravity.TOP))
         } else {
+            // Equal halves above and below keep the record button in the middle
             val side = linear(true)
-            side.add(gallery, dp(48), dp(48))
-            side.add(Space(this), 1, 0, 0, 1f)
+            val above = linear(true)
+            above.add(gallery, dp(48), dp(48))
+            val below = linear(true)
+            below.add(wheel, dp(84), dp(84), 0)
+            below.add(Space(this), 1, 0, 0, 1f)
+            below.add(flipButton, dp(48), dp(48))
+            side.add(above, -1, 0, 0, 1f)
             side.add(shutter, dp(72), dp(72))
-            side.add(Space(this), 1, 0, 0, 1f)
-            side.add(flipButton, dp(48), dp(48))
+            side.add(below, -1, 0, 0, 1f)
             val left = FrameLayout(this)
             left.addView(bottom, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM))
             left.addView(top, FrameLayout.LayoutParams(-1, -2, Gravity.TOP))
@@ -567,7 +582,7 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
         applyZoomAssist()
         if (recording) tick()
         if (recording && !shownRecording) clock.appear(-dp(20).toFloat())
-        shownExpanded = expanded && panel != "process"
+        shownExpanded = open
         shownPanel = panel
         shownRecording = recording
         shownShutterColor = color
@@ -576,7 +591,9 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
 
     /** The expanded settings: equal cells, in two rows on a portrait screen. */
     private fun buildSettings(top: LinearLayout, tall: Boolean, size: Pair<Int, Int>?, format: String) {
-        val cells = ArrayList<View>()
+        val groups = LinkedHashMap<String, ArrayList<View>>()
+        var cells = ArrayList<View>()
+        fun group(name: String) { cells = groups.getOrPut(name) { ArrayList() } }
         fun cell(title: String, value: String, key: String?, on: Boolean = false, click: () -> Unit) {
             val box = linear(true)
             val name = label(title, 9f, 0xFFBBBBBB.toInt())
@@ -592,34 +609,54 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
             box.setOnClickListener { click() }
             cells.add(box)
         }
+        group("RECORDING")
         if (size != null) {
             val out = outputSize(size)
             cell("$chosenFps FPS", "${out.first}×${out.second}", "res") { toggle("res") }
         }
-        cell("RATIO", ratios().first { it.second == ratio() }.first, "ratio") { toggle("ratio") }
         cell(if (videoMode) "CODEC" else "FORMAT", format, "format") { toggle("format") }
-        if (videoMode && !rawVideo) cell("PROCESSING", process, "process", process != "Standard") { toggle("process") }
         if (videoMode && !rawVideo) cell("BITRATE", "$bitrate Mbps", "rate") { toggle("rate") }
+        cell("RATIO", ratios().first { it.second == ratio() }.first, "ratio") { toggle("ratio") }
+
+        group("IMAGE")
+        if (videoMode && !rawVideo) cell("PROCESSING", process, "process", process != "Standard") { toggle("process") }
         if (videoMode && pro && !rawVideo) cell("PROFILE", if (logOn) "Log" else "Std", "log") { toggle("log") }
         cell("STABILIZE", activeStab(), "stab") { toggle("stab") }
         cell("FLASH", activeFlash(), "flash") { toggle("flash") }
-        cell("ASSIST", assistName(), "assist") { toggle("assist") }
-        cell("RENDER", "MCRAW", null) { openRenderer() }
-        cell("GRID", gridStyle, "grid", gridStyle != "Off") { toggle("grid") }
-        cell("VIGNETTE FIX", if (!canDisableShading()) "Phone" else if (vignetteFix) "On" else "Off", null) {
+        cell("VIGNETTE", if (!canDisableShading()) "Phone" else if (vignetteFix) "On" else "Off", null) {
             if (!canDisableShading()) say("This lens cannot turn vignette correction off")
             else { vignetteFix = !vignetteFix; updatePreview(); buildOverlay() }
         }
-        cell("SCOPE", "▮▮▮", null, showHistogram) { showHistogram = !showHistogram; buildOverlay() }
-        cell("PRO", if (pro) "ON" else "OFF", null, pro) {
+
+        group("ASSIST")
+        cell("FOCUS", assistName(), "assist") { toggle("assist") }
+        cell("GRID", gridStyle, "grid", gridStyle != "Off") { toggle("grid") }
+        cell("SCOPE", if (showHistogram) "On" else "Off", null, showHistogram) {
+            showHistogram = !showHistogram; buildOverlay()
+        }
+
+        group("APP")
+        cell("PRO", if (pro) "On" else "Off", null, pro) {
             if (!recording) { pro = !pro; panel = null; updatePreview(); buildOverlay() }
         }
-        val perRow = if (tall) 5 else if (cells.size > 10) (cells.size + 1) / 2 else cells.size
-        cells.chunked(perRow).forEachIndexed { line, group ->
+        cell("RENDER", "MCRAW", null) { openRenderer() }
+        cell("MORE", "⋯", "settings") { expanded = false; toggle("settings") }
+
+        // One card per group: stacked in portrait, two side by side in landscape
+        groups.entries.chunked(if (tall) 1 else 2).forEachIndexed { line, pair ->
             val row = linear(false)
+            pair.forEach { (name, members) ->
+                val card = linear(true).apply { setPadding(dp(4), dp(4), dp(4), dp(3)) }
+                card.background = glass(16)
+                card.add(label(name, 9f, ACCENT).apply { gravity = Gravity.START; letterSpacing = 0.12f }, -1, -2, 2)
+                val items = linear(false)
+                members.forEach { items.add(it, 0, dp(40), 2, 1f) }
+                // Same cell width on every portrait card
+                if (tall) repeat(5 - members.size) { items.add(Space(this), 0, 1, 2, 1f) }
+                card.add(items, -1, -2, 0)
+                row.add(card, 0, -2, 3, if (tall) 1f else members.size.toFloat())
+            }
             if (!shownExpanded) row.appear(-dp(18).toFloat(), line * 55L)
-            group.forEach { row.add(it, 0, dp(44), 3, 1f) }
-            repeat(perRow - group.size) { row.add(Space(this), 0, 1, 3, 1f) }
             top.add(row, -1, -2, 0)
         }
     }
@@ -813,7 +850,8 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
                     Theme.save(this, t)
                 } })
                 chips("", listOf(option("Audio", audioOn) { audioOn = !audioOn },
-                    option("Open MCRAW renderer", false) { openRenderer() }))
+                    option("Open MCRAW renderer", false) { openRenderer() },
+                    option("Done", false) { panel = null }))
             }
             "ev" -> {
                 if (!::chars.isInitialized) return null

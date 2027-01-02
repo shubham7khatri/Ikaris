@@ -229,7 +229,12 @@ class ModeWheel(context: Context) : View(context) {
         typeface = android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.BOLD)
     }
     private val density = resources.displayMetrics.density
-    private val spacing = 78 * density
+    /** Vertical on the side column in landscape, horizontal in portrait. */
+    var vertical = false
+        set(value) { field = value; invalidate() }
+    private val spacing get() = (if (vertical) 28 else 82) * density
+    private fun along(e: android.view.MotionEvent) = if (vertical) e.y else e.x
+    private val length get() = if (vertical) height else width
     private var items = emptyList<String>()
     private var accent = -1
     private var position = 0f
@@ -251,17 +256,23 @@ class ModeWheel(context: Context) : View(context) {
     }
 
     override fun onDraw(canvas: Canvas) {
-        val middle = width / 2f
+        val middle = length / 2f
         items.forEachIndexed { i, name ->
             val distance = kotlin.math.abs(i - position)
             val near = (1f - distance).coerceIn(0f, 1f)
-            paint.textSize = (12f + 3f * near) * density
+            paint.textSize = (11f + 3f * near) * density
             paint.color = if (near > 0.5f) accent else 0xFFFFFFFF.toInt()
-            paint.alpha = (255 * (1f - 0.45f * distance.coerceAtMost(1f))).toInt()
-            canvas.drawText(name, middle + (i - position) * spacing, height / 2f + paint.textSize / 3, paint)
+            paint.alpha = (255 * (1f - 0.5f * distance.coerceAtMost(1f))).toInt()
+            paint.setShadowLayer(3 * density, 0f, 0f, 0xFF000000.toInt())
+            val offset = (i - position) * spacing
+            val x = if (vertical) width / 2f else middle + offset
+            val y = if (vertical) middle + offset else height / 2f - 2 * density
+            canvas.drawText(name, x, y + paint.textSize / 3, paint)
         }
         paint.color = accent
-        canvas.drawCircle(middle, height - 3 * density, 2 * density, paint)
+        paint.clearShadowLayer()
+        if (vertical) canvas.drawCircle(7 * density, middle, 2.5f * density, paint)
+        else canvas.drawCircle(middle, height - 4 * density, 2.5f * density, paint)
     }
 
     private fun settle(target: Int) {
@@ -289,7 +300,7 @@ class ModeWheel(context: Context) : View(context) {
             android.view.MotionEvent.ACTION_DOWN -> {
                 glide?.cancel()
                 parent?.requestDisallowInterceptTouchEvent(true)
-                downX = e.x
+                downX = along(e)
                 downPosition = position
                 dragged = false
                 speed = android.view.VelocityTracker.obtain()
@@ -297,20 +308,56 @@ class ModeWheel(context: Context) : View(context) {
             }
             android.view.MotionEvent.ACTION_MOVE -> {
                 speed?.addMovement(e)
-                if (kotlin.math.abs(e.x - downX) > 6 * density) dragged = true
-                if (dragged) position = (downPosition - (e.x - downX) / spacing).coerceIn(0f, items.size - 1f)
+                if (kotlin.math.abs(along(e) - downX) > 6 * density) dragged = true
+                if (dragged) position = (downPosition - (along(e) - downX) / spacing).coerceIn(0f, items.size - 1f)
                 invalidate()
             }
             android.view.MotionEvent.ACTION_UP, android.view.MotionEvent.ACTION_CANCEL -> {
                 speed?.addMovement(e)
                 speed?.computeCurrentVelocity(1000)
-                val flick = -(speed?.xVelocity ?: 0f) / spacing * 0.12f
+                val flick = -((if (vertical) speed?.yVelocity else speed?.xVelocity) ?: 0f) / spacing * 0.12f
                 speed?.recycle()
                 speed = null
-                val goal = if (dragged) position + flick else position + (e.x - width / 2f) / spacing
+                val goal = if (dragged) position + flick else position + (along(e) - length / 2f) / spacing
                 settle(kotlin.math.round(goal).toInt().coerceIn(0, items.size - 1))
             }
         }
         return true
+    }
+}
+
+/** Camera switch: two arrows chasing each other round a small lens. */
+class FlipView(context: Context) : View(context) {
+    private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = 0xFFFFFFFF.toInt()
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        val size = minOf(width, height).toFloat()
+        val cx = width / 2f
+        val cy = height / 2f
+        val r = size * 0.24f
+        val head = size * 0.085f
+        paint.style = Paint.Style.STROKE
+        paint.strokeWidth = size * 0.042f
+        for (half in 0..1) {
+            canvas.save()
+            canvas.rotate(half * 180f, cx, cy)
+            canvas.drawArc(cx - r, cy - r, cx + r, cy + r, 200f, 130f, false, paint)
+            // Arrow head at the end of the arc, pointing along it
+            val angle = Math.toRadians(330.0)
+            val x = cx + r * kotlin.math.cos(angle).toFloat()
+            val y = cy + r * kotlin.math.sin(angle).toFloat()
+            val tip = android.graphics.Path()
+            tip.moveTo(x - head, y - head * 0.25f)
+            tip.lineTo(x, y)
+            tip.lineTo(x + head * 0.25f, y - head)
+            canvas.drawPath(tip, paint)
+            canvas.restore()
+        }
+        paint.style = Paint.Style.FILL
+        canvas.drawCircle(cx, cy, size * 0.065f, paint)
     }
 }
