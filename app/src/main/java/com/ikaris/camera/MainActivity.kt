@@ -98,6 +98,8 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
     private var showHistogram = false
     private var rotationSetting = 0
     private var sizeIndex = 0
+    private var process = "Standard"
+    private var boost = 100
     private var rawVideo = false
     private var rawHalf = true
     private var rawSize = 0 to 0
@@ -552,6 +554,7 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
         }
         cell("RATIO", ratios().first { it.second == ratio() }.first, "ratio") { toggle("ratio") }
         cell(if (videoMode) "CODEC" else "FORMAT", format, "format") { toggle("format") }
+        if (videoMode && !rawVideo) cell("PROCESSING", process, "process", process != "Standard") { toggle("process") }
         if (videoMode && !rawVideo) cell("BITRATE", "$bitrate Mbps", "rate") { toggle("rate") }
         if (videoMode && pro && !rawVideo) cell("PROFILE", if (logOn) "Log" else "Std", "log") { toggle("log") }
         cell("STABILIZE", activeStab(), "stab") { toggle("stab") }
@@ -670,9 +673,20 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
         }
         fun option(name: String, on: Boolean, pick: () -> Unit) = Triple(name, on, pick)
         when (key) {
-            "rate" -> if (!recording) chips("MBPS", listOf(30, 50, 80, 100, 130).map { b ->
-                option("$b", b == bitrate) { bitrate = b }
-            })
+            "rate" -> if (!recording) {
+                chips("MBPS", listOf(30, 50, 80, 100, 130).map { b -> option("$b", b == bitrate) { bitrate = b } })
+                addBitrateSlider(box)
+            }
+            "process" -> if (!recording) {
+                chips("PROCESSING", listOf("Standard", "Safe", "Minimal", "Native").map { name ->
+                    option(name, name == process) {
+                        if (name == "Native" && !canLog()) say("This lens has no custom curve; use Minimal")
+                        else { process = name; updatePreview() }
+                    }
+                })
+                box.add(label(processHint(), 11f, 0xFFBBBBBB.toInt()))
+                box.add(label(processReport(), 11f, ACCENT).also { it.tag = "processReport" })
+            }
             "res" -> if (!recording && videoMode && rawVideo) {
                 chips("RAW SIZE", listOf(
                     option("Half (lighter)", rawHalf) { rawHalf = true },
@@ -750,6 +764,10 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
                         option("Steady", steadyAf) { steadyAf = true },
                         option("Continuous", !steadyAf) { steadyAf = false; holding = false; updatePreview() }))
                     addSlider(box, key)
+                    if (key == "iso" && maxBoost() > 100) chips("BOOST", listOf(100, 200, 400, 800)
+                        .filter { it <= maxBoost() }.map { b ->
+                            option("${b / 100}x", b == minOf(boost, maxBoost())) { boost = b; updatePreview() }
+                        })
                 }
             }
         }
@@ -802,6 +820,71 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
             override fun onStopTrackingTouch(s: SeekBar) { buildOverlay() }
         })
         box.add(bar, dp(280), dp(32), 0)
+    }
+
+    private fun addBitrateSlider(box: LinearLayout) {
+        val text = label("Custom: $bitrate Mbps", 12f)
+        val bar = SeekBar(this)
+        bar.max = 24 // 10 to 130 in steps of 5
+        bar.progress = (bitrate - 10) / 5
+        bar.progressTintList = ColorStateList.valueOf(ACCENT)
+        bar.thumbTintList = ColorStateList.valueOf(ACCENT)
+        bar.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(s: SeekBar, p: Int, fromUser: Boolean) {
+                if (!fromUser) return
+                bitrate = 10 + p * 5
+                text.text = "Custom: $bitrate Mbps"
+            }
+            override fun onStartTrackingTouch(s: SeekBar) {}
+            override fun onStopTrackingTouch(s: SeekBar) { buildOverlay() }
+        })
+        box.add(text, -2, -2, 0)
+        box.add(bar, dp(280), dp(32), 0)
+    }
+
+    private fun processHint() = when (process) {
+        "Safe" -> "Normal contrast. Sharpening off, noise reduction at its lowest."
+        "Minimal" -> "Phone colour and contrast. Sharpening and noise reduction off."
+        "Native" -> "Flatter Ikaris curve. Sharpening and noise reduction off."
+        else -> "The phone's normal processing."
+    }
+
+    /** What the camera says it actually applied, which may differ from the request. */
+    private fun processReport(): String {
+        val r = lastResult ?: return ""
+        val names = mapOf(0 to "off", 1 to "fast", 2 to "high", 3 to "minimal", 4 to "zero-lag")
+        val noise = names[r.get(CaptureResult.NOISE_REDUCTION_MODE)] ?: "not reported"
+        val edge = names[r.get(CaptureResult.EDGE_MODE)] ?: "not reported"
+        return "Camera reports: noise reduction $noise, sharpening $edge"
+    }
+
+    private fun maxBoost() = if (::chars.isInitialized)
+        chars.get(CameraCharacteristics.CONTROL_POST_RAW_SENSITIVITY_BOOST_RANGE)?.upper ?: 100 else 100
+
+    /** Asks the image processor to do less. Only modes the lens lists are requested. */
+    private fun applyProcessing(b: CaptureRequest.Builder) {
+        if (process == "Standard" || !videoMode || rawVideo) return
+        val noise = chars.get(CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES) ?: intArrayOf()
+        val edge = chars.get(CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES) ?: intArrayOf()
+        val off = CameraMetadata.NOISE_REDUCTION_MODE_OFF
+        val low = CameraMetadata.NOISE_REDUCTION_MODE_MINIMAL
+        val wanted = if (process == "Safe") listOf(low, CameraMetadata.NOISE_REDUCTION_MODE_FAST, off)
+            else listOf(off, low, CameraMetadata.NOISE_REDUCTION_MODE_FAST)
+        wanted.firstOrNull { it in noise }?.let { b.set(CaptureRequest.NOISE_REDUCTION_MODE, it) }
+        if (CameraMetadata.EDGE_MODE_OFF in edge) b.set(CaptureRequest.EDGE_MODE, CameraMetadata.EDGE_MODE_OFF)
+        if (process == "Native" && !logOn && canLog()) applyCurve(b) { x -> 0.025f + 0.95f * x.pow(1 / 2.2f) }
+    }
+
+    private fun applyCurve(b: CaptureRequest.Builder, curve: (Float) -> Float) {
+        val count = minOf(64, chars.get(CameraCharacteristics.TONEMAP_MAX_CURVE_POINTS) ?: 64)
+        val points = FloatArray(count * 2)
+        for (i in 0 until count) {
+            val x = (i / (count - 1f)).pow(2) // more points in the shadows
+            points[i * 2] = x
+            points[i * 2 + 1] = curve(x).coerceIn(0f, 1f)
+        }
+        b.set(CaptureRequest.TONEMAP_MODE, CameraMetadata.TONEMAP_MODE_CONTRAST_CURVE)
+        b.set(CaptureRequest.TONEMAP_CURVE, TonemapCurve(points, points, points))
     }
 
     private fun say(text: String) = runOnUiThread { message = text; status?.text = text }
@@ -963,7 +1046,10 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
         if (ticks % 40 == 0) battery?.text = batteryText()
         holdFocus(pixels)
         if (showHistogram) histogram.bins = bins
-        if (++ticks % 4 == 0) refreshValues()
+        if (++ticks % 4 == 0) {
+            refreshValues()
+            controls.findViewWithTag<TextView>("processReport")?.text = processReport()
+        }
 
         val isoLocked = isLocked("iso")
         val shutterLocked = isLocked("shutter")
@@ -1130,17 +1216,10 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
             b.set(CaptureRequest.CONTROL_AWB_MODE, CameraMetadata.CONTROL_AWB_MODE_AUTO)
         }
 
-        if (logOn && videoMode && canLog()) {
-            val count = minOf(64, chars.get(CameraCharacteristics.TONEMAP_MAX_CURVE_POINTS) ?: 64)
-            val points = FloatArray(count * 2)
-            for (i in 0 until count) {
-                val x = (i / (count - 1f)).pow(2) // more points in the shadows
-                points[i * 2] = x
-                points[i * 2 + 1] = LogCurve.encode(x).coerceIn(0f, 1f)
-            }
-            b.set(CaptureRequest.TONEMAP_MODE, CameraMetadata.TONEMAP_MODE_CONTRAST_CURVE)
-            b.set(CaptureRequest.TONEMAP_CURVE, TonemapCurve(points, points, points))
-        }
+        applyProcessing(b)
+        if (logOn && videoMode && canLog()) applyCurve(b) { x -> LogCurve.encode(x) }
+        if (maxBoost() > 100) b.set(CaptureRequest.CONTROL_POST_RAW_SENSITIVITY_BOOST,
+            if (isLocked("iso") || isLocked("shutter")) minOf(boost, maxBoost()) else 100)
     }
 
     // ---------------------------------------------------------------- camera
