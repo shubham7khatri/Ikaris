@@ -2,13 +2,9 @@ package com.ikaris.camera
 
 import android.content.Context
 import android.graphics.Canvas
-import android.graphics.drawable.Drawable
+import android.graphics.drawable.GradientDrawable
 import android.graphics.RectF
-import android.graphics.PixelFormat
-import android.graphics.BitmapShader
-import android.graphics.Shader
 import android.graphics.Matrix
-import android.graphics.ColorFilter
 import android.graphics.Bitmap
 import android.graphics.Paint
 import android.view.View
@@ -86,71 +82,6 @@ object LogCurve {
     fun decode(value: Float) = ((1f + K).pow(value) - 1f) / K
 }
 
-class FrostDrawable(private val host: View, private val behind: View, private val image: () -> Bitmap?,
-                    private val rotate: Matrix, private val radius: Float, private val tintColor: Int,
-                    private val line: Float) : Drawable() {
-    private val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
-    private val area = RectF()
-    private val here = IntArray(2)
-    private val there = IntArray(2)
-
-    override fun draw(canvas: Canvas) {
-        area.set(bounds)
-        val round = minOf(radius, area.height() / 2, area.width() / 2)
-        paint.style = Paint.Style.FILL
-        paint.shader = null
-        paint.color = 0xFF15181C.toInt()
-        canvas.drawRoundRect(area, round, round, paint)
-        val picture = image()
-        if (picture != null && behind.width > 0) {
-            host.getLocationInWindow(here)
-            behind.getLocationInWindow(there)
-            // Edge pixels repeat beyond the preview, so a panel half outside it looks even
-            val shader = BitmapShader(picture, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
-            val place = Matrix()
-            place.setScale(behind.width / picture.width.toFloat(), behind.height / picture.height.toFloat())
-            place.postConcat(rotate)
-            place.postTranslate((there[0] - here[0]).toFloat(), (there[1] - here[1]).toFloat())
-            shader.setLocalMatrix(place)
-            paint.color = 0xFF000000.toInt()
-            paint.shader = shader
-            canvas.drawRoundRect(area, round, round, paint)
-            paint.shader = null
-        }
-        paint.color = tintColor
-        canvas.drawRoundRect(area, round, round, paint)
-        paint.style = Paint.Style.STROKE
-        paint.strokeWidth = line
-        paint.color = 0x40FFFFFF
-        canvas.drawRoundRect(area, round, round, paint)
-    }
-
-    override fun setAlpha(alpha: Int) {}
-    override fun setColorFilter(filter: ColorFilter?) {}
-    @Deprecated("Required by Drawable")
-    override fun getOpacity() = PixelFormat.TRANSLUCENT
-}
-
-/** Simple two-pass box blur of a small ARGB image. */
-fun boxBlur(source: IntArray, width: Int, height: Int, reach: Int): IntArray {
-    fun pass(input: IntArray, dx: Int, dy: Int) = IntArray(input.size) { index ->
-        val x = index % width
-        val y = index / width
-        var r = 0
-        var g = 0
-        var b = 0
-        for (k in -reach..reach) {
-            val p = input[(y + k * dy).coerceIn(0, height - 1) * width + (x + k * dx).coerceIn(0, width - 1)]
-            r += p shr 16 and 255
-            g += p shr 8 and 255
-            b += p and 255
-        }
-        val n = reach * 2 + 1
-        (255 shl 24) or (r / n shl 16) or (g / n shl 8) or (b / n)
-    }
-    return pass(pass(source, 1, 0), 0, 1)
-}
-
 /** Red marks on sharp edges, drawn over the preview. */
 class Peaking(context: Context, private val rotate: Matrix) : View(context) {
     var image: Bitmap? = null
@@ -173,4 +104,38 @@ fun edges(source: IntArray, size: Int): IntArray {
         if (kotlin.math.abs(strength) > 36) marks[i] = 0xFFFF2D2D.toInt()
     }
     return marks
+}
+
+/** Solid colour themes. */
+class Theme(val title: String, val accent: Int, val panel: Int, val line: Int) {
+    fun shape(context: Context, radius: Int, fill: Int): GradientDrawable {
+        val density = context.resources.displayMetrics.density
+        return GradientDrawable().apply {
+            setColor(fill)
+            cornerRadius = radius * density
+            setStroke(density.toInt().coerceAtLeast(1), line)
+        }
+    }
+
+    companion object {
+        private fun theme(title: String, accent: Long, panel: Long, line: Long) =
+            Theme(title, accent.toInt(), panel.toInt(), line.toInt())
+
+        val all = listOf(
+            theme("Amber", 0xFFFFB300, 0xE6121418, 0x33FFFFFF),
+            theme("Cyan", 0xFF22D3EE, 0xE6081C24, 0x5522D3EE),
+            theme("Lime", 0xFFA3E635, 0xE60F1A0A, 0x55A3E635),
+            theme("Rose", 0xFFFB7185, 0xE6220D14, 0x55FB7185),
+            theme("Cobalt", 0xFF60A5FA, 0xF20B1533, 0x6660A5FA),
+            theme("Contrast", 0xFFFFFF00, 0xFF000000, 0xFFFFFFFF))
+
+        fun load(context: Context): Theme {
+            val name = context.getSharedPreferences("ikaris", Context.MODE_PRIVATE).getString("theme", null)
+            return all.firstOrNull { it.title == name } ?: all[0]
+        }
+
+        fun save(context: Context, theme: Theme) {
+            context.getSharedPreferences("ikaris", Context.MODE_PRIVATE).edit().putString("theme", theme.title).apply()
+        }
+    }
 }
